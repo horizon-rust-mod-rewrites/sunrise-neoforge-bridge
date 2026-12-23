@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::api::{global_registry, ChannelSpec, SessionInfo};
 use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
-use crate::wire::{read_frame, write_frame};
+use crate::wire::{decode_raw_frame, read_raw_frame, write_frame};
 
 const NF_SCHEME_PREFIX: &str = "nf://";
 
@@ -148,9 +148,15 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
     let mut client_reader = client_stream;
 
     let c2s_handle = thread::spawn(move || {
-        loop {
+        'c2s: loop {
+            // Read the outer length-prefixed frame BEFORE sampling `c2s_compression`,
+            // because the S2C thread may activate SetCompression while this thread is
+            // blocked waiting for `LoginAcknowledged`.
+            let Ok(raw) = read_raw_frame(&mut client_reader) else {
+                break;
+            };
             let threshold = *c2s_compression.lock().unwrap();
-            let Ok((packet_id, payload)) = read_frame(&mut client_reader, threshold) else {
+            let Ok((packet_id, payload)) = decode_raw_frame(&raw, threshold) else {
                 break;
             };
 
@@ -172,13 +178,13 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             for (fwd_id, fwd_payload) in actions.forward {
                 let mut w = c2s_server_writer.lock().unwrap();
                 if write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold).is_err() {
-                    return;
+                    break 'c2s;
                 }
             }
             for (rep_id, rep_payload) in actions.reply_to_sender {
                 let mut w = c2s_client_writer.lock().unwrap();
                 if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
-                    return;
+                    break 'c2s;
                 }
             }
 
@@ -193,13 +199,18 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             }
         }
+        let _ = c2s_server_writer.lock().unwrap().shutdown(Shutdown::Both);
+        let _ = c2s_client_writer.lock().unwrap().shutdown(Shutdown::Both);
     });
 
     // S2C pump on current thread (NeoForge 767 -> Sunrise 777)
     let mut server_reader = server_stream;
-    loop {
+    's2c: loop {
+        let Ok(raw) = read_raw_frame(&mut server_reader) else {
+            break;
+        };
         let threshold = *compression.lock().unwrap();
-        let Ok((packet_id, payload)) = read_frame(&mut server_reader, threshold) else {
+        let Ok((packet_id, payload)) = decode_raw_frame(&raw, threshold) else {
             break;
         };
 
@@ -229,13 +240,13 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         for (fwd_id, fwd_payload) in actions.forward {
             let mut w = client_writer.lock().unwrap();
             if write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold).is_err() {
-                break;
+                break 's2c;
             }
         }
         for (rep_id, rep_payload) in actions.reply_to_sender {
             let mut w = server_writer.lock().unwrap();
             if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
-                break;
+                break 's2c;
             }
         }
 
@@ -248,6 +259,8 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         }
     }
 
+    let _ = client_writer.lock().unwrap().shutdown(Shutdown::Both);
+    let _ = server_writer.lock().unwrap().shutdown(Shutdown::Both);
     let _ = c2s_handle.join();
     Ok(())
 }
@@ -389,6 +402,77 @@ mod tests {
 
         // Client receives FinishConfiguration (0x03).
         let (id, _fin) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x03);
+
+        drop(client);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn end_to_end_tcp_proxy_handles_compression_activated_before_login_acknowledged() {
+        use crate::wire::{self, Reader, Writer};
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00); // Handshake
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00); // LoginHello
+
+            // Enable compression (threshold 256) before LoginFinished, like NeoForge/vanilla.
+            let mut comp = Writer::new();
+            comp.varint(256);
+            wire::write_frame(&mut sock, 0x03, &comp.data, None).unwrap();
+
+            let mut lf = Writer::new();
+            lf.bytes(&[0x22; 16]);
+            lf.string("CompTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, Some(256)).unwrap();
+
+            // Expect compressed LoginAcknowledged (0x03).
+            let (id, ack) = wire::read_frame(&mut sock, Some(256)).unwrap();
+            assert_eq!(id, 0x03);
+            assert!(ack.is_empty());
+
+            // Send compressed FinishConfiguration (0x03).
+            wire::write_frame(&mut sock, 0x03, &[], Some(256)).unwrap();
+        });
+
+        let nf_addr = format!("nf://127.0.0.1:{server_port}");
+        let proxy_addr = rewrite_join_address(&nf_addr);
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+
+        let mut hello = Writer::new();
+        hello.string("CompTester");
+        hello.bytes(&[0x22; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+
+        let (id, comp) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x03);
+        let mut r = Reader::new(&comp);
+        assert_eq!(r.varint().unwrap(), 256);
+
+        let (id, _lf) = wire::read_frame(&mut client, Some(256)).unwrap();
+        assert_eq!(id, 0x02);
+
+        // Client now sends compressed LoginAcknowledged.
+        wire::write_frame(&mut client, 0x03, &[], Some(256)).unwrap();
+
+        let (id, _fin) = wire::read_frame(&mut client, Some(256)).unwrap();
         assert_eq!(id, 0x03);
 
         drop(client);

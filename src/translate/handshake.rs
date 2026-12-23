@@ -53,7 +53,7 @@ pub fn translate_status_s2c(packet_id: i32, payload: &[u8]) -> WireResult<Transl
         return Ok(TranslationActions::forward_one(packet_id, payload.to_vec()));
     }
     let mut r = Reader::new(payload);
-    let json = r.string(32767)?;
+    let json = r.string(1_048_576)?;
     let rewritten = rewrite_status_protocol(&json, PROTOCOL_NEOFORGE_767, PROTOCOL_SUNRISE_777);
     let mut w = Writer::with_capacity(rewritten.len() + 5);
     w.string(&rewritten);

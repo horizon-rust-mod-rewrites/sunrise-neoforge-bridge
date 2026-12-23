@@ -650,8 +650,14 @@ fn translate_spawn_info(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<String
     w.varint(dim_type);
     w.string(&dimension);
     w.i64(seed);
-    w.u8(game_type);
-    w.i8(prev_game_type);
+    // Sunrise 777 encodes `game_type` as VarInt and `previous_game_type` as OptVarInt
+    // (0 = None, otherwise value + 1), whereas 767 uses u8 and i8 (-1 = None).
+    w.varint(i32::from(game_type));
+    if prev_game_type < 0 {
+        w.varint(0);
+    } else {
+        w.varint(i32::from(prev_game_type) + 1);
+    }
     w.bool(is_debug);
     w.bool(is_flat);
     w.bool(has_death);
@@ -688,6 +694,8 @@ pub fn translate_login_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String
     w.bool(r.bool()?); // do_limited_crafting
 
     let dimension = translate_spawn_info(&mut r, &mut w)?;
+    // Sunrise 777 `Login` includes `online_mode: bool` right before `enforces_secure_chat`.
+    w.bool(false);
     w.bool(r.bool()?); // enforces_secure_chat
     Ok((w.data, dimension))
 }
@@ -965,16 +973,20 @@ pub fn translate_default_spawn_767_to_777(
     Ok(w.data)
 }
 
-/// Translate `SetTime` (`767 -> 777`: adds `tick_day_time: bool`).
+/// Translate `SetTime` (`767 -> 777`: `(game_time, day_time)` -> `{ game_time, clocks: List<ClockState> }`).
 pub fn translate_set_time_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
     let game_time = r.i64()?;
     let day_time = r.i64()?;
     let tick_day_time = day_time >= 0;
-    let mut w = Writer::with_capacity(17);
+    let total_ticks = day_time.unsigned_abs() as i64;
+    let mut w = Writer::with_capacity(32);
     w.i64(game_time);
-    w.i64(day_time.unsigned_abs() as i64);
-    w.bool(tick_day_time);
+    w.varint(1); // 1 clock entry (overworld clock id 0)
+    w.varint(0); // clock: VarInt
+    w.varlong(total_ticks); // total_ticks: VarLong
+    w.f32(0.0); // partial_tick: Float
+    w.f32(if tick_day_time { 1.0 } else { 0.0 }); // rate: Float
     Ok(w.data)
 }
 
@@ -1213,5 +1225,72 @@ mod tests {
 
         let chat = translate_c2s(c2s_777::CHAT, b"hello").unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hello".to_vec())]);
+    }
+
+    #[test]
+    fn translates_login_spawn_info_and_set_time_for_777() {
+        let mut lw = Writer::new();
+        lw.i32(7); // entity_id
+        lw.bool(false); // hardcore
+        lw.varint(1);
+        lw.string("minecraft:overworld");
+        lw.varint(20); // max_players
+        lw.varint(10); // chunk_radius
+        lw.varint(10); // simulation_distance
+        lw.bool(false); // reduced_debug_info
+        lw.bool(true); // show_death_screen
+        lw.bool(false); // do_limited_crafting
+        // SpawnInfo (767)
+        lw.varint(0); // dim_type
+        lw.string("minecraft:overworld");
+        lw.i64(12345); // seed
+        lw.u8(1); // creative
+        lw.i8(-1); // previous_game_type = None
+        lw.bool(false); // debug
+        lw.bool(false); // flat
+        lw.bool(false); // has_death
+        lw.varint(0); // portal_cooldown
+        lw.bool(false); // enforces_secure_chat
+
+        let (lout, dim) = translate_login_767_to_777(&lw.data).unwrap();
+        assert_eq!(dim, "minecraft:overworld");
+        let mut lr = Reader::new(&lout);
+        assert_eq!(lr.i32().unwrap(), 7);
+        assert!(!lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 1);
+        assert_eq!(lr.string(256).unwrap(), "minecraft:overworld");
+        assert_eq!(lr.varint().unwrap(), 20);
+        assert_eq!(lr.varint().unwrap(), 10);
+        assert_eq!(lr.varint().unwrap(), 10);
+        assert!(!lr.bool().unwrap());
+        assert!(lr.bool().unwrap());
+        assert!(!lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 0);
+        assert_eq!(lr.string(256).unwrap(), "minecraft:overworld");
+        assert_eq!(lr.i64().unwrap(), 12345);
+        assert_eq!(lr.varint().unwrap(), 1); // VarInt game_type
+        assert_eq!(lr.varint().unwrap(), 0); // OptVarInt None
+        assert!(!lr.bool().unwrap());
+        assert!(!lr.bool().unwrap());
+        assert!(!lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 0);
+        assert_eq!(lr.varint().unwrap(), 63); // sea_level
+        assert!(!lr.bool().unwrap()); // online_mode
+        assert!(!lr.bool().unwrap()); // enforces_secure_chat
+        assert_eq!(lr.remaining(), 0);
+
+        // SetTime (767 -> 777 ClockState list)
+        let mut tw = Writer::new();
+        tw.i64(1000);
+        tw.i64(-6000); // frozen day_time
+        let tout = translate_set_time_767_to_777(&tw.data).unwrap();
+        let mut tr = Reader::new(&tout);
+        assert_eq!(tr.i64().unwrap(), 1000);
+        assert_eq!(tr.varint().unwrap(), 1);
+        assert_eq!(tr.varint().unwrap(), 0);
+        assert_eq!(tr.varlong().unwrap(), 6000);
+        assert_eq!(tr.f32().unwrap(), 0.0);
+        assert_eq!(tr.f32().unwrap(), 0.0);
+        assert_eq!(tr.remaining(), 0);
     }
 }

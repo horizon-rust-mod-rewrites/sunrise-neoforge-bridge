@@ -25,3 +25,13 @@ bindings = [
     { name = "size", ty = "(f32, f32)", value = "size" },
     { name = "saves", ty = "&Path", value = "saves" },
 ]
+
+[[native.mixin]]
+id = "ping_list_servers"
+target = "sunrise_client_lib::multiplayer::Screen::list"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/ping_list_servers.rs"
+bindings = [
+    { name = "saves", ty = "&Path", value = "saves" },
+]
