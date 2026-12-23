@@ -1,0 +1,397 @@
+//! In-process `127.0.0.1:<port>` TCP translating proxy bridging Sunrise 26.3 (`777`)
+//! clients to NeoForge 1.21.1 (`21.1.248`, protocol `767`) servers.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use crate::api::{global_registry, ChannelSpec, SessionInfo};
+use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
+use crate::wire::{read_frame, write_frame};
+
+const NF_SCHEME_PREFIX: &str = "nf://";
+
+static PROXY_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+static PROBED_CHANNELS: OnceLock<Mutex<HashMap<String, Vec<ChannelSpec>>>> = OnceLock::new();
+
+fn proxy_cache() -> &'static Mutex<HashMap<String, &'static str>> {
+    PROXY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probed_channels_store() -> &'static Mutex<HashMap<String, Vec<ChannelSpec>>> {
+    PROBED_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve whether `address` should be intercepted by the NeoForge bridge.
+///
+/// Matches `nf://<host>[:port]` (case-insensitive) or any custom matcher registered via
+/// [`crate::api::register_server_matcher`]. Returns `None` for all other addresses.
+pub fn resolve_upstream_target(address: &str) -> Option<UpstreamTarget> {
+    let trimmed = address.trim();
+    if trimmed.len() >= NF_SCHEME_PREFIX.len()
+        && trimmed[..NF_SCHEME_PREFIX.len()].eq_ignore_ascii_case(NF_SCHEME_PREFIX)
+    {
+        return UpstreamTarget::parse(&trimmed[NF_SCHEME_PREFIX.len()..]);
+    }
+
+    let matched = global_registry()
+        .read()
+        .ok()
+        .and_then(|reg| reg.match_server(trimmed));
+    matched.and_then(|raw| UpstreamTarget::parse(&raw))
+}
+
+/// Mixin entrypoint invoked by `sunrise_client_lib::multiplayer::Screen::click`.
+///
+/// Intercepts `nf://...` (and registered server matcher targets), binds an in-process
+/// `127.0.0.1:<port>` translating proxy, and returns `"127.0.0.1:<port>"` (`&'static str`).
+/// Leaves all other addresses untouched.
+pub fn rewrite_join_address(address: &str) -> &str {
+    let Some(upstream) = resolve_upstream_target(address) else {
+        return address;
+    };
+    match ensure_proxy_for(upstream) {
+        Ok(local_addr) => local_addr,
+        Err(_) => address,
+    }
+}
+
+/// Ensure a local `127.0.0.1:<port>` proxy listener is running for `upstream` and return
+/// its static address string.
+pub fn ensure_proxy_for(upstream: UpstreamTarget) -> io::Result<&'static str> {
+    let key = upstream.socket_addr();
+    if let Ok(cache) = proxy_cache().lock() {
+        if let Some(&existing) = cache.get(&key) {
+            return Ok(existing);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let local_port = listener.local_addr()?.port();
+    let local_str: &'static str = Box::leak(format!("127.0.0.1:{local_port}").into_boxed_str());
+
+    if let Ok(mut cache) = proxy_cache().lock() {
+        cache.insert(key, local_str);
+    }
+
+    thread::Builder::new()
+        .name(format!("nf-bridge-accept-{local_port}"))
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(client_stream) = incoming else {
+                    break;
+                };
+                let target = upstream.clone();
+                let _ = thread::Builder::new()
+                    .name("nf-bridge-conn".to_owned())
+                    .spawn(move || {
+                        let _ = handle_connection(client_stream, target);
+                    });
+            }
+        })?;
+
+    Ok(local_str)
+}
+
+struct DisconnectGuard {
+    session: Arc<Mutex<Option<SessionInfo>>>,
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.session.lock() {
+            if let Some(info) = guard.take() {
+                if let Ok(reg) = global_registry().read() {
+                    reg.fire_on_disconnect(&info);
+                }
+            }
+        }
+    }
+}
+
+fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::Result<()> {
+    let _ = client_stream.set_nodelay(true);
+    let server_addr = upstream.socket_addr();
+    let server_stream = TcpStream::connect(&server_addr)?;
+    let _ = server_stream.set_nodelay(true);
+    let _ = server_stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = client_stream.set_read_timeout(Some(Duration::from_secs(60)));
+
+    let extra_channels = probed_channels_store()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&server_addr).cloned())
+        .unwrap_or_default();
+
+    let translator = Arc::new(Mutex::new(ConnectionTranslator::with_extra_channels(
+        upstream,
+        extra_channels,
+    )));
+    let compression: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+    let connected_session: Arc<Mutex<Option<SessionInfo>>> = Arc::new(Mutex::new(None));
+    let _disconnect_guard = DisconnectGuard {
+        session: Arc::clone(&connected_session),
+    };
+
+    let client_writer = Arc::new(Mutex::new(client_stream.try_clone()?));
+    let server_writer = Arc::new(Mutex::new(server_stream.try_clone()?));
+
+    // C2S pump thread (Sunrise 777 -> NeoForge 767)
+    let c2s_translator = Arc::clone(&translator);
+    let c2s_compression = Arc::clone(&compression);
+    let c2s_server_writer = Arc::clone(&server_writer);
+    let c2s_client_writer = Arc::clone(&client_writer);
+    let c2s_connected = Arc::clone(&connected_session);
+    let mut client_reader = client_stream;
+
+    let c2s_handle = thread::spawn(move || {
+        loop {
+            let threshold = *c2s_compression.lock().unwrap();
+            let Ok((packet_id, payload)) = read_frame(&mut client_reader, threshold) else {
+                break;
+            };
+
+            let (actions, entered_play) = {
+                let mut tr = c2s_translator.lock().unwrap();
+                let prev = tr.state;
+                let Ok(actions) = tr.translate_c2s(packet_id, &payload) else {
+                    break;
+                };
+                let entered = if prev != ProtocolState::Play && tr.state == ProtocolState::Play {
+                    Some(tr.session.clone())
+                } else {
+                    None
+                };
+                (actions, entered)
+            };
+
+            let current_threshold = *c2s_compression.lock().unwrap();
+            for (fwd_id, fwd_payload) in actions.forward {
+                let mut w = c2s_server_writer.lock().unwrap();
+                if write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold).is_err() {
+                    return;
+                }
+            }
+            for (rep_id, rep_payload) in actions.reply_to_sender {
+                let mut w = c2s_client_writer.lock().unwrap();
+                if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
+                    return;
+                }
+            }
+
+            if let Some(info) = entered_play {
+                let mut guard = c2s_connected.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(info.clone());
+                    drop(guard);
+                    if let Ok(reg) = global_registry().read() {
+                        reg.fire_on_connect(&info);
+                    }
+                }
+            }
+        }
+    });
+
+    // S2C pump on current thread (NeoForge 767 -> Sunrise 777)
+    let mut server_reader = server_stream;
+    loop {
+        let threshold = *compression.lock().unwrap();
+        let Ok((packet_id, payload)) = read_frame(&mut server_reader, threshold) else {
+            break;
+        };
+
+        let actions = {
+            let mut tr = translator.lock().unwrap();
+            let Ok(reg) = global_registry().read() else {
+                break;
+            };
+            match tr.translate_s2c(packet_id, &payload, &reg) {
+                Ok(a) => a,
+                Err(_) => break,
+            }
+        };
+
+        if !actions.probed_channels.is_empty() {
+            if let Ok(mut store) = probed_channels_store().lock() {
+                let entry = store.entry(server_addr.clone()).or_default();
+                for ch in &actions.probed_channels {
+                    if !entry.iter().any(|existing| existing.id == ch.id) {
+                        entry.push(ch.clone());
+                    }
+                }
+            }
+        }
+
+        let current_threshold = *compression.lock().unwrap();
+        for (fwd_id, fwd_payload) in actions.forward {
+            let mut w = client_writer.lock().unwrap();
+            if write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold).is_err() {
+                break;
+            }
+        }
+        for (rep_id, rep_payload) in actions.reply_to_sender {
+            let mut w = server_writer.lock().unwrap();
+            if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
+                break;
+            }
+        }
+
+        if let Some(new_threshold) = actions.set_compression {
+            *compression.lock().unwrap() = new_threshold;
+        }
+
+        if actions.disconnect_reason.is_some() {
+            break;
+        }
+    }
+
+    let _ = c2s_handle.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_non_nf_addresses_untouched_and_intercepts_nf_scheme() {
+        assert_eq!(
+            resolve_upstream_target("play.hypixel.net:25565"),
+            None
+        );
+        assert_eq!(
+            resolve_upstream_target("nf://example.org:25570"),
+            Some(UpstreamTarget {
+                host: "example.org".into(),
+                port: 25570,
+            })
+        );
+        assert_eq!(
+            resolve_upstream_target("NF://neoforge.local"),
+            Some(UpstreamTarget {
+                host: "neoforge.local".into(),
+                port: 25565,
+            })
+        );
+        assert_eq!(
+            rewrite_join_address("vanilla.example.com:25565"),
+            "vanilla.example.com:25565"
+        );
+    }
+
+    #[test]
+    fn rewrites_nf_address_to_loopback_proxy_and_reuses_binding() {
+        let first = rewrite_join_address("nf://127.0.0.1:25999");
+        let second = rewrite_join_address("nf://127.0.0.1:25999");
+        assert!(first.starts_with("127.0.0.1:"));
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn end_to_end_tcp_proxy_bridges_777_client_to_767_server_with_config_reply() {
+        use crate::api::{self, ChannelFlow, ChannelSpec, PayloadAction};
+        use crate::wire::{self, Reader, Writer};
+
+        let chan = "e2e_proxy_test:auth";
+        api::register_config_channel(
+            ChannelSpec::new(chan, "1", ChannelFlow::Bidirectional, false),
+            |_session, data, reply| {
+                let mut out = b"ok:".to_vec();
+                out.extend_from_slice(data);
+                reply.send(chan, &out);
+                PayloadAction::Handled
+            },
+        );
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+            // 1. Expect rewritten 767 Handshake.
+            let (id, hs) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+            let mut r = Reader::new(&hs);
+            assert_eq!(r.varint().unwrap(), 767);
+            assert_eq!(r.string(255).unwrap(), "127.0.0.1");
+            assert_eq!(r.u16().unwrap(), server_port);
+            assert_eq!(r.varint().unwrap(), 2); // Login
+
+            // 2. Expect LoginHello.
+            let (id, hello) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+            let mut r = Reader::new(&hello);
+            assert_eq!(r.string(16).unwrap(), "BridgeTester");
+
+            // 3. Send 767 LoginFinished (trailing strict_error_handling: bool).
+            let mut lf = Writer::new();
+            lf.bytes(&[0x11; 16]);
+            lf.string("BridgeTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, None).unwrap();
+
+            // 4. Expect LoginAcknowledged (0x03).
+            let (id, _ack) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x03);
+
+            // 5. Send S2C custom config payload on e2e_proxy_test:auth.
+            let mut cfg = Writer::new();
+            cfg.string(chan);
+            cfg.bytes(b"nonce42");
+            wire::write_frame(&mut sock, 0x01, &cfg.data, None).unwrap();
+
+            // 6. Expect C2S PayloadReply from the registered addon handler.
+            let (id, reply_pkt) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x02);
+            let mut r = Reader::new(&reply_pkt);
+            assert_eq!(r.string(32767).unwrap(), chan);
+            assert_eq!(r.rest(), b"ok:nonce42");
+
+            // 7. Send FinishConfiguration (0x03).
+            wire::write_frame(&mut sock, 0x03, &[], None).unwrap();
+        });
+
+        let nf_addr = format!("nf://127.0.0.1:{server_port}");
+        let proxy_addr = rewrite_join_address(&nf_addr);
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // Client sends 777 Handshake.
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+
+        // Client sends LoginHello.
+        let mut hello = Writer::new();
+        hello.string("BridgeTester");
+        hello.bytes(&[0x11; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+
+        // Client receives translated 777 LoginFinished (trailing u128 session = 0).
+        let (id, lf) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x02);
+        let mut r = Reader::new(&lf);
+        assert_eq!(r.bytes(16).unwrap(), &[0x11; 16]);
+        assert_eq!(r.string(16).unwrap(), "BridgeTester");
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.bytes(16).unwrap(), &[0u8; 16]);
+
+        // Client sends LoginAcknowledged.
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+
+        // Client receives FinishConfiguration (0x03).
+        let (id, _fin) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x03);
+
+        drop(client);
+        server_thread.join().unwrap();
+    }
+}
