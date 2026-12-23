@@ -1,9 +1,14 @@
-fn ping_list_servers(
-    servers: &[ServerEntry],
-    pings: &Pings,
-    icons: &Icons,
-    saves: &Path,
-) {
+fn ping_list_servers(screen: Screen, saves: &Path) -> Screen {
+    let Screen::List {
+        ref servers,
+        ref pings,
+        ref icons,
+        ..
+    } = screen
+    else {
+        return screen;
+    };
+
     let mut bridge_targets: Vec<(String, ServerEntry)> = Vec::new();
     for s in servers {
         let rewritten = mod_sunrise_neoforge_bridge::rewrite_join_address(&s.ip);
@@ -14,7 +19,7 @@ fn ping_list_servers(
         }
     }
     if bridge_targets.is_empty() {
-        return;
+        return screen;
     }
 
     let tmp_pings: Pings = Arc::default();
@@ -63,4 +68,6 @@ fn ping_list_servers(
                 }
             }
         });
+
+    screen
 }
