@@ -1,0 +1,1217 @@
+//! Play state (`767 <-> 777`) packet ID and wire format translation, custom Play payload
+//! dispatch via [`crate::api`], and modded block/item/entity remapping through
+//! [`crate::remap::RemapTable`].
+
+use crate::api::{BridgeRegistry, PayloadAction, PayloadReply};
+use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
+use crate::remap::RemapTable;
+use crate::translate::configuration::translate_client_information_777_to_767;
+use crate::translate::{ConnectionTranslator, ProtocolState, TranslationActions};
+use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireResult, Writer};
+
+/// MC 1.21.1 (protocol 767) Clientbound Play packet IDs.
+pub mod s2c_767 {
+    pub const BUNDLE_DELIMITER: i32 = 0x00;
+    pub const ADD_ENTITY: i32 = 0x01;
+    pub const ANIMATE: i32 = 0x03;
+    pub const BLOCK_CHANGED_ACK: i32 = 0x05;
+    pub const BLOCK_DESTRUCTION: i32 = 0x06;
+    pub const BLOCK_EVENT: i32 = 0x08;
+    pub const BLOCK_UPDATE: i32 = 0x09;
+    pub const CHANGE_DIFFICULTY: i32 = 0x0B;
+    pub const CHUNK_BATCH_FINISHED: i32 = 0x0C;
+    pub const CHUNK_BATCH_START: i32 = 0x0D;
+    pub const CONTAINER_CLOSE: i32 = 0x12;
+    pub const CONTAINER_SET_CONTENT: i32 = 0x13;
+    pub const CONTAINER_SET_DATA: i32 = 0x14;
+    pub const CONTAINER_SET_SLOT: i32 = 0x15;
+    pub const CUSTOM_PAYLOAD: i32 = 0x19;
+    pub const DISCONNECT: i32 = 0x1D;
+    pub const ENTITY_EVENT: i32 = 0x1F;
+    pub const FORGET_LEVEL_CHUNK: i32 = 0x21;
+    pub const GAME_EVENT: i32 = 0x22;
+    pub const HURT_ANIMATION: i32 = 0x24;
+    pub const KEEP_ALIVE: i32 = 0x26;
+    pub const LEVEL_CHUNK_WITH_LIGHT: i32 = 0x27;
+    pub const LEVEL_EVENT: i32 = 0x28;
+    pub const LIGHT_UPDATE: i32 = 0x2A;
+    pub const LOGIN: i32 = 0x2B;
+    pub const MOVE_ENTITY_POS: i32 = 0x2E;
+    pub const MOVE_ENTITY_POS_ROT: i32 = 0x2F;
+    pub const MOVE_ENTITY_ROT: i32 = 0x30;
+    pub const OPEN_SIGN_EDITOR: i32 = 0x34;
+    pub const PING: i32 = 0x35;
+    pub const PONG_RESPONSE: i32 = 0x36;
+    pub const PLAYER_ABILITIES: i32 = 0x38;
+    pub const PLAYER_POSITION: i32 = 0x40;
+    pub const REMOVE_ENTITIES: i32 = 0x42;
+    pub const RESPAWN: i32 = 0x47;
+    pub const ROTATE_HEAD: i32 = 0x48;
+    pub const SECTION_BLOCKS_UPDATE: i32 = 0x49;
+    pub const SET_ACTION_BAR_TEXT: i32 = 0x4C;
+    pub const SET_CAMERA: i32 = 0x52;
+    pub const SET_HELD_SLOT: i32 = 0x53;
+    pub const SET_CHUNK_CACHE_CENTER: i32 = 0x54;
+    pub const SET_CHUNK_CACHE_RADIUS: i32 = 0x55;
+    pub const SET_DEFAULT_SPAWN_POSITION: i32 = 0x56;
+    pub const SET_ENTITY_MOTION: i32 = 0x5A;
+    pub const SET_EXPERIENCE: i32 = 0x5C;
+    pub const SET_HEALTH: i32 = 0x5D;
+    pub const SET_SIMULATION_DISTANCE: i32 = 0x63;
+    pub const SET_TIME: i32 = 0x64;
+    pub const START_CONFIGURATION: i32 = 0x69;
+    pub const SYSTEM_CHAT: i32 = 0x6C;
+    pub const TAB_LIST: i32 = 0x6D;
+    pub const TAKE_ITEM_ENTITY: i32 = 0x6F;
+    pub const TELEPORT_ENTITY: i32 = 0x70;
+}
+
+/// Sunrise 26.3 (protocol 777) Clientbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
+pub mod s2c_777 {
+    pub const BUNDLE_DELIMITER: i32 = 0;
+    pub const ADD_ENTITY: i32 = 1;
+    pub const ANIMATE: i32 = 2;
+    pub const BLOCK_CHANGED_ACK: i32 = 4;
+    pub const BLOCK_DESTRUCTION: i32 = 5;
+    pub const BLOCK_EVENT: i32 = 7;
+    pub const BLOCK_UPDATE: i32 = 8;
+    pub const CHANGE_DIFFICULTY: i32 = 10;
+    pub const CHUNK_BATCH_FINISHED: i32 = 11;
+    pub const CHUNK_BATCH_START: i32 = 12;
+    pub const CONTAINER_CLOSE: i32 = 17;
+    pub const CONTAINER_SET_CONTENT: i32 = 18;
+    pub const CONTAINER_SET_DATA: i32 = 19;
+    pub const CONTAINER_SET_SLOT: i32 = 20;
+    pub const CUSTOM_PAYLOAD: i32 = 24;
+    pub const DISCONNECT: i32 = 32;
+    pub const ENTITY_EVENT: i32 = 34;
+    pub const FORGET_LEVEL_CHUNK: i32 = 38;
+    pub const GAME_EVENT: i32 = 39;
+    pub const HURT_ANIMATION: i32 = 43;
+    pub const KEEP_ALIVE: i32 = 45;
+    pub const LEVEL_CHUNK_WITH_LIGHT: i32 = 46;
+    pub const LEVEL_EVENT: i32 = 47;
+    pub const LIGHT_UPDATE: i32 = 49;
+    pub const LOGIN: i32 = 50;
+    pub const MOVE_ENTITY_POS: i32 = 54;
+    pub const MOVE_ENTITY_POS_ROT: i32 = 55;
+    pub const MOVE_ENTITY_ROT: i32 = 57;
+    pub const OPEN_SIGN_EDITOR: i32 = 61;
+    pub const PING: i32 = 62;
+    pub const PONG_RESPONSE: i32 = 63;
+    pub const PLAYER_ABILITIES: i32 = 65;
+    pub const PLAYER_POSITION: i32 = 73;
+    pub const REMOVE_ENTITIES: i32 = 78;
+    pub const RESPAWN: i32 = 84;
+    pub const ROTATE_HEAD: i32 = 85;
+    pub const SECTION_BLOCKS_UPDATE: i32 = 86;
+    pub const SET_ACTION_BAR_TEXT: i32 = 89;
+    pub const SET_CAMERA: i32 = 95;
+    pub const SET_CHUNK_CACHE_CENTER: i32 = 96;
+    pub const SET_CHUNK_CACHE_RADIUS: i32 = 97;
+    pub const SET_DEFAULT_SPAWN_POSITION: i32 = 99;
+    pub const SET_ENTITY_MOTION: i32 = 103;
+    pub const SET_EXPERIENCE: i32 = 105;
+    pub const SET_HEALTH: i32 = 106;
+    pub const SET_HELD_SLOT: i32 = 107;
+    pub const SET_SIMULATION_DISTANCE: i32 = 113;
+    pub const SET_TIME: i32 = 115;
+    pub const START_CONFIGURATION: i32 = 120;
+    pub const SYSTEM_CHAT: i32 = 124;
+    pub const TAB_LIST: i32 = 125;
+    pub const TAKE_ITEM_ENTITY: i32 = 127;
+    pub const TELEPORT_ENTITY: i32 = 128;
+}
+
+/// Sunrise 26.3 (protocol 777) Serverbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
+pub mod c2s_777 {
+    pub const ACCEPT_TELEPORTATION: i32 = 0;
+    pub const CHAT_ACK: i32 = 6;
+    pub const CHAT_COMMAND: i32 = 7;
+    pub const CHAT_COMMAND_SIGNED: i32 = 8;
+    pub const CHAT: i32 = 9;
+    pub const CHUNK_BATCH_RECEIVED: i32 = 11;
+    pub const CLIENT_COMMAND: i32 = 12;
+    pub const CLIENT_TICK_END: i32 = 13;
+    pub const CLIENT_INFORMATION: i32 = 14;
+    pub const CONFIGURATION_ACKNOWLEDGED: i32 = 16;
+    pub const CONTAINER_CLOSE: i32 = 19;
+    pub const CUSTOM_PAYLOAD: i32 = 22;
+    pub const KEEP_ALIVE: i32 = 28;
+    pub const MOVE_PLAYER_POS: i32 = 30;
+    pub const MOVE_PLAYER_POS_ROT: i32 = 31;
+    pub const MOVE_PLAYER_ROT: i32 = 32;
+    pub const MOVE_PLAYER_STATUS_ONLY: i32 = 33;
+    pub const PLAYER_ABILITIES: i32 = 40;
+    pub const PLAYER_ACTION: i32 = 41;
+    pub const PLAYER_COMMAND: i32 = 42;
+    pub const PLAYER_INPUT: i32 = 43;
+    pub const PLAYER_LOADED: i32 = 44;
+    pub const PONG: i32 = 45;
+    pub const SET_CARRIED_ITEM: i32 = 54;
+    pub const USE_ITEM_ON: i32 = 66;
+    pub const USE_ITEM: i32 = 67;
+}
+
+/// MC 1.21.1 (protocol 767) Serverbound Play packet IDs.
+pub mod c2s_767 {
+    pub const ACCEPT_TELEPORTATION: i32 = 0x00;
+    pub const CHAT_ACK: i32 = 0x03;
+    pub const CHAT_COMMAND: i32 = 0x04;
+    pub const CHAT_COMMAND_SIGNED: i32 = 0x05;
+    pub const CHAT: i32 = 0x06;
+    pub const CHUNK_BATCH_RECEIVED: i32 = 0x08;
+    pub const CLIENT_COMMAND: i32 = 0x09;
+    pub const CLIENT_INFORMATION: i32 = 0x0A;
+    pub const CONFIGURATION_ACKNOWLEDGED: i32 = 0x0C;
+    pub const CONTAINER_CLOSE: i32 = 0x0F;
+    pub const CUSTOM_PAYLOAD: i32 = 0x12;
+    pub const KEEP_ALIVE: i32 = 0x18;
+    pub const MOVE_PLAYER_POS: i32 = 0x1A;
+    pub const MOVE_PLAYER_POS_ROT: i32 = 0x1B;
+    pub const MOVE_PLAYER_ROT: i32 = 0x1C;
+    pub const MOVE_PLAYER_STATUS_ONLY: i32 = 0x1D;
+    pub const PLAYER_ABILITIES: i32 = 0x23;
+    pub const PLAYER_ACTION: i32 = 0x24;
+    pub const PLAYER_COMMAND: i32 = 0x25;
+    pub const PONG: i32 = 0x27;
+    pub const SET_CARRIED_ITEM: i32 = 0x2F;
+    pub const USE_ITEM_ON: i32 = 0x38;
+    pub const USE_ITEM: i32 = 0x39;
+}
+
+/// Translate C->S Play packets (`777 -> 767`).
+pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationActions> {
+    match packet_id {
+        c2s_777::ACCEPT_TELEPORTATION => Ok(TranslationActions::forward_one(
+            c2s_767::ACCEPT_TELEPORTATION,
+            payload.to_vec(),
+        )),
+        c2s_777::CHAT_ACK => Ok(TranslationActions::forward_one(
+            c2s_767::CHAT_ACK,
+            payload.to_vec(),
+        )),
+        c2s_777::CHAT_COMMAND => Ok(TranslationActions::forward_one(
+            c2s_767::CHAT_COMMAND,
+            payload.to_vec(),
+        )),
+        c2s_777::CHAT_COMMAND_SIGNED => Ok(TranslationActions::forward_one(
+            c2s_767::CHAT_COMMAND_SIGNED,
+            payload.to_vec(),
+        )),
+        c2s_777::CHAT => Ok(TranslationActions::forward_one(
+            c2s_767::CHAT,
+            payload.to_vec(),
+        )),
+        c2s_777::CHUNK_BATCH_RECEIVED => Ok(TranslationActions::forward_one(
+            c2s_767::CHUNK_BATCH_RECEIVED,
+            payload.to_vec(),
+        )),
+        c2s_777::CLIENT_COMMAND => Ok(TranslationActions::forward_one(
+            c2s_767::CLIENT_COMMAND,
+            payload.to_vec(),
+        )),
+        c2s_777::CLIENT_INFORMATION => {
+            let translated = translate_client_information_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::CLIENT_INFORMATION,
+                translated,
+            ))
+        }
+        c2s_777::CONFIGURATION_ACKNOWLEDGED => Ok(TranslationActions {
+            forward: vec![(c2s_767::CONFIGURATION_ACKNOWLEDGED, Vec::new())],
+            next_state: Some(ProtocolState::Configuration),
+            ..TranslationActions::default()
+        }),
+        c2s_777::CONTAINER_CLOSE => Ok(TranslationActions::forward_one(
+            c2s_767::CONTAINER_CLOSE,
+            payload.to_vec(),
+        )),
+        c2s_777::CUSTOM_PAYLOAD => Ok(TranslationActions::forward_one(
+            c2s_767::CUSTOM_PAYLOAD,
+            payload.to_vec(),
+        )),
+        c2s_777::KEEP_ALIVE => Ok(TranslationActions::forward_one(
+            c2s_767::KEEP_ALIVE,
+            payload.to_vec(),
+        )),
+        c2s_777::MOVE_PLAYER_POS => {
+            let out = translate_move_flags_to_bool(payload, 24)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::MOVE_PLAYER_POS,
+                out,
+            ))
+        }
+        c2s_777::MOVE_PLAYER_POS_ROT => {
+            let out = translate_move_flags_to_bool(payload, 32)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::MOVE_PLAYER_POS_ROT,
+                out,
+            ))
+        }
+        c2s_777::MOVE_PLAYER_ROT => {
+            let out = translate_move_flags_to_bool(payload, 8)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::MOVE_PLAYER_ROT,
+                out,
+            ))
+        }
+        c2s_777::MOVE_PLAYER_STATUS_ONLY => {
+            let out = translate_move_flags_to_bool(payload, 0)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::MOVE_PLAYER_STATUS_ONLY,
+                out,
+            ))
+        }
+        c2s_777::PLAYER_ABILITIES => Ok(TranslationActions::forward_one(
+            c2s_767::PLAYER_ABILITIES,
+            payload.to_vec(),
+        )),
+        c2s_777::PLAYER_ACTION => Ok(TranslationActions::forward_one(
+            c2s_767::PLAYER_ACTION,
+            payload.to_vec(),
+        )),
+        c2s_777::PLAYER_COMMAND => Ok(TranslationActions::forward_one(
+            c2s_767::PLAYER_COMMAND,
+            payload.to_vec(),
+        )),
+        c2s_777::PONG => Ok(TranslationActions::forward_one(
+            c2s_767::PONG,
+            payload.to_vec(),
+        )),
+        c2s_777::SET_CARRIED_ITEM => Ok(TranslationActions::forward_one(
+            c2s_767::SET_CARRIED_ITEM,
+            payload.to_vec(),
+        )),
+        c2s_777::USE_ITEM_ON => Ok(TranslationActions::forward_one(
+            c2s_767::USE_ITEM_ON,
+            payload.to_vec(),
+        )),
+        c2s_777::USE_ITEM => Ok(TranslationActions::forward_one(
+            c2s_767::USE_ITEM,
+            payload.to_vec(),
+        )),
+        c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_INPUT | c2s_777::PLAYER_LOADED => {
+            Ok(TranslationActions::drop_packet())
+        }
+        _ => Ok(TranslationActions::drop_packet()),
+    }
+}
+
+/// Convert 777's trailing `flags: u8` (`bit 0 = on_ground`) to 767's `on_ground: bool`.
+fn translate_move_flags_to_bool(payload: &[u8], prefix_bytes: usize) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let prefix = r.bytes(prefix_bytes)?;
+    let flags = r.u8()?;
+    let mut w = Writer::with_capacity(prefix_bytes + 1);
+    w.bytes(prefix);
+    w.bool((flags & 0x01) != 0);
+    Ok(w.data)
+}
+
+/// Translate S->C Play packets (`767 -> 777`), routing custom Play payloads and modded
+/// block/item/entity IDs through [`BridgeRegistry`].
+pub fn translate_s2c(
+    ctx: &mut ConnectionTranslator,
+    packet_id: i32,
+    payload: &[u8],
+    registry: &BridgeRegistry,
+) -> WireResult<TranslationActions> {
+    match packet_id {
+        s2c_767::BUNDLE_DELIMITER => Ok(TranslationActions::forward_one(
+            s2c_777::BUNDLE_DELIMITER,
+            Vec::new(),
+        )),
+        s2c_767::LOGIN => {
+            let (out, dim) = translate_login_767_to_777(payload)?;
+            ctx.current_dimension = dim;
+            Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
+        }
+        s2c_767::RESPAWN => {
+            let (out, dim) = translate_respawn_767_to_777(payload)?;
+            ctx.current_dimension = dim;
+            Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
+        }
+        s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
+            let out = translate_chunk_with_light_767_to_777(
+                payload,
+                ctx.section_count,
+                ctx.block_global_bits,
+                ctx.biome_global_bits,
+                &ctx.remap,
+                registry,
+            )?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::LEVEL_CHUNK_WITH_LIGHT,
+                out,
+            ))
+        }
+        s2c_767::BLOCK_UPDATE => {
+            let out = translate_block_update_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(s2c_777::BLOCK_UPDATE, out))
+        }
+        s2c_767::SECTION_BLOCKS_UPDATE => {
+            let out = translate_section_blocks_update_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::SECTION_BLOCKS_UPDATE,
+                out,
+            ))
+        }
+        s2c_767::ADD_ENTITY => {
+            let out = translate_add_entity_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(s2c_777::ADD_ENTITY, out))
+        }
+        s2c_767::CONTAINER_SET_CONTENT => {
+            let out = translate_container_set_content_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::CONTAINER_SET_CONTENT,
+                out,
+            ))
+        }
+        s2c_767::CONTAINER_SET_SLOT => {
+            let out = translate_container_set_slot_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::CONTAINER_SET_SLOT,
+                out,
+            ))
+        }
+        s2c_767::CUSTOM_PAYLOAD => {
+            let mut r = Reader::new(payload);
+            let channel = r.string(32767)?;
+            let data = r.rest();
+            if channel == CHANNEL_NEOFORGE_SPLIT {
+                match ctx.negotiator.feed_split_part(data)? {
+                    PayloadOutcome::ReassembledPacket(raw) => {
+                        let mut inner = Reader::new(&raw);
+                        let inner_id = inner.varint()?;
+                        return translate_s2c(ctx, inner_id, inner.rest(), registry);
+                    }
+                    _ => return Ok(TranslationActions::drop_packet()),
+                }
+            }
+
+            let mut reply = PayloadReply::new();
+            if let Some(action) =
+                registry.dispatch_play_payload(&channel, &ctx.session, data, &mut reply)
+            {
+                let reply_packets = encode_c2s_play_replies(reply.into_packets());
+                return match action {
+                    PayloadAction::Handled => Ok(TranslationActions {
+                        reply_to_sender: reply_packets,
+                        ..TranslationActions::default()
+                    }),
+                    PayloadAction::PassThrough => Ok(TranslationActions {
+                        forward: vec![(s2c_777::CUSTOM_PAYLOAD, payload.to_vec())],
+                        reply_to_sender: reply_packets,
+                        ..TranslationActions::default()
+                    }),
+                    PayloadAction::Disconnect(reason) => {
+                        let mut w = Writer::new();
+                        write_nbt_text(&mut w, &reason);
+                        Ok(TranslationActions {
+                            forward: vec![(s2c_777::DISCONNECT, w.data)],
+                            reply_to_sender: reply_packets,
+                            disconnect_reason: Some(reason),
+                            ..TranslationActions::default()
+                        })
+                    }
+                };
+            }
+
+            if channel == "minecraft:brand" {
+                Ok(TranslationActions::forward_one(
+                    s2c_777::CUSTOM_PAYLOAD,
+                    payload.to_vec(),
+                ))
+            } else {
+                Ok(TranslationActions::drop_packet())
+            }
+        }
+        s2c_767::PLAYER_POSITION => {
+            let out = translate_player_position_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::PLAYER_POSITION,
+                out,
+            ))
+        }
+        s2c_767::SET_DEFAULT_SPAWN_POSITION => {
+            let out = translate_default_spawn_767_to_777(payload, &ctx.current_dimension)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::SET_DEFAULT_SPAWN_POSITION,
+                out,
+            ))
+        }
+        s2c_767::SET_TIME => {
+            let out = translate_set_time_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(s2c_777::SET_TIME, out))
+        }
+        s2c_767::SET_ENTITY_MOTION => {
+            let out = translate_set_entity_motion_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::SET_ENTITY_MOTION,
+                out,
+            ))
+        }
+        s2c_767::MOVE_ENTITY_POS => {
+            let out = translate_move_entity_pos_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::MOVE_ENTITY_POS,
+                out,
+            ))
+        }
+        s2c_767::MOVE_ENTITY_POS_ROT => {
+            let out = translate_move_entity_pos_rot_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::MOVE_ENTITY_POS_ROT,
+                out,
+            ))
+        }
+        s2c_767::MOVE_ENTITY_ROT => {
+            let out = translate_move_entity_rot_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::MOVE_ENTITY_ROT,
+                out,
+            ))
+        }
+        s2c_767::TELEPORT_ENTITY => {
+            let out = translate_teleport_entity_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::TELEPORT_ENTITY,
+                out,
+            ))
+        }
+        s2c_767::START_CONFIGURATION => Ok(TranslationActions {
+            forward: vec![(s2c_777::START_CONFIGURATION, Vec::new())],
+            next_state: Some(ProtocolState::Configuration),
+            ..TranslationActions::default()
+        }),
+        s2c_767::KEEP_ALIVE => Ok(TranslationActions::forward_one(
+            s2c_777::KEEP_ALIVE,
+            payload.to_vec(),
+        )),
+        s2c_767::PING => Ok(TranslationActions::forward_one(
+            s2c_777::PING,
+            payload.to_vec(),
+        )),
+        s2c_767::PONG_RESPONSE => Ok(TranslationActions::forward_one(
+            s2c_777::PONG_RESPONSE,
+            payload.to_vec(),
+        )),
+        s2c_767::DISCONNECT => Ok(TranslationActions::forward_one(
+            s2c_777::DISCONNECT,
+            payload.to_vec(),
+        )),
+        s2c_767::SYSTEM_CHAT => Ok(TranslationActions::forward_one(
+            s2c_777::SYSTEM_CHAT,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_ACTION_BAR_TEXT => Ok(TranslationActions::forward_one(
+            s2c_777::SET_ACTION_BAR_TEXT,
+            payload.to_vec(),
+        )),
+        s2c_767::TAB_LIST => Ok(TranslationActions::forward_one(
+            s2c_777::TAB_LIST,
+            payload.to_vec(),
+        )),
+        s2c_767::CHUNK_BATCH_START => Ok(TranslationActions::forward_one(
+            s2c_777::CHUNK_BATCH_START,
+            payload.to_vec(),
+        )),
+        s2c_767::CHUNK_BATCH_FINISHED => Ok(TranslationActions::forward_one(
+            s2c_777::CHUNK_BATCH_FINISHED,
+            payload.to_vec(),
+        )),
+        s2c_767::FORGET_LEVEL_CHUNK => Ok(TranslationActions::forward_one(
+            s2c_777::FORGET_LEVEL_CHUNK,
+            payload.to_vec(),
+        )),
+        s2c_767::LIGHT_UPDATE => Ok(TranslationActions::forward_one(
+            s2c_777::LIGHT_UPDATE,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_CHUNK_CACHE_CENTER => Ok(TranslationActions::forward_one(
+            s2c_777::SET_CHUNK_CACHE_CENTER,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_CHUNK_CACHE_RADIUS => Ok(TranslationActions::forward_one(
+            s2c_777::SET_CHUNK_CACHE_RADIUS,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_SIMULATION_DISTANCE => Ok(TranslationActions::forward_one(
+            s2c_777::SET_SIMULATION_DISTANCE,
+            payload.to_vec(),
+        )),
+        s2c_767::GAME_EVENT => Ok(TranslationActions::forward_one(
+            s2c_777::GAME_EVENT,
+            payload.to_vec(),
+        )),
+        s2c_767::CHANGE_DIFFICULTY => Ok(TranslationActions::forward_one(
+            s2c_777::CHANGE_DIFFICULTY,
+            payload.to_vec(),
+        )),
+        s2c_767::PLAYER_ABILITIES => Ok(TranslationActions::forward_one(
+            s2c_777::PLAYER_ABILITIES,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_HEALTH => Ok(TranslationActions::forward_one(
+            s2c_777::SET_HEALTH,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_EXPERIENCE => Ok(TranslationActions::forward_one(
+            s2c_777::SET_EXPERIENCE,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_HELD_SLOT => Ok(TranslationActions::forward_one(
+            s2c_777::SET_HELD_SLOT,
+            payload.to_vec(),
+        )),
+        s2c_767::CONTAINER_CLOSE => Ok(TranslationActions::forward_one(
+            s2c_777::CONTAINER_CLOSE,
+            payload.to_vec(),
+        )),
+        s2c_767::CONTAINER_SET_DATA => Ok(TranslationActions::forward_one(
+            s2c_777::CONTAINER_SET_DATA,
+            payload.to_vec(),
+        )),
+        s2c_767::BLOCK_CHANGED_ACK => Ok(TranslationActions::forward_one(
+            s2c_777::BLOCK_CHANGED_ACK,
+            payload.to_vec(),
+        )),
+        s2c_767::BLOCK_DESTRUCTION => Ok(TranslationActions::forward_one(
+            s2c_777::BLOCK_DESTRUCTION,
+            payload.to_vec(),
+        )),
+        s2c_767::BLOCK_EVENT => Ok(TranslationActions::forward_one(
+            s2c_777::BLOCK_EVENT,
+            payload.to_vec(),
+        )),
+        s2c_767::LEVEL_EVENT => Ok(TranslationActions::forward_one(
+            s2c_777::LEVEL_EVENT,
+            payload.to_vec(),
+        )),
+        s2c_767::REMOVE_ENTITIES => Ok(TranslationActions::forward_one(
+            s2c_777::REMOVE_ENTITIES,
+            payload.to_vec(),
+        )),
+        s2c_767::ROTATE_HEAD => Ok(TranslationActions::forward_one(
+            s2c_777::ROTATE_HEAD,
+            payload.to_vec(),
+        )),
+        s2c_767::ANIMATE => Ok(TranslationActions::forward_one(
+            s2c_777::ANIMATE,
+            payload.to_vec(),
+        )),
+        s2c_767::ENTITY_EVENT => Ok(TranslationActions::forward_one(
+            s2c_777::ENTITY_EVENT,
+            payload.to_vec(),
+        )),
+        s2c_767::HURT_ANIMATION => Ok(TranslationActions::forward_one(
+            s2c_777::HURT_ANIMATION,
+            payload.to_vec(),
+        )),
+        s2c_767::SET_CAMERA => Ok(TranslationActions::forward_one(
+            s2c_777::SET_CAMERA,
+            payload.to_vec(),
+        )),
+        s2c_767::OPEN_SIGN_EDITOR => Ok(TranslationActions::forward_one(
+            s2c_777::OPEN_SIGN_EDITOR,
+            payload.to_vec(),
+        )),
+        s2c_767::TAKE_ITEM_ENTITY => Ok(TranslationActions::forward_one(
+            s2c_777::TAKE_ITEM_ENTITY,
+            payload.to_vec(),
+        )),
+        _ => Ok(TranslationActions::drop_packet()),
+    }
+}
+
+fn encode_c2s_play_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<u8>)> {
+    replies
+        .into_iter()
+        .map(|(ch, body)| {
+            let mut w = Writer::with_capacity(ch.len() + body.len() + 5);
+            w.string(&ch);
+            w.bytes(&body);
+            (c2s_767::CUSTOM_PAYLOAD, w.data)
+        })
+        .collect()
+}
+
+fn translate_spawn_info(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<String> {
+    let dim_type = r.varint()?;
+    let dimension = r.string(256)?;
+    let seed = r.i64()?;
+    let game_type = r.u8()?;
+    let prev_game_type = r.i8()?;
+    let is_debug = r.bool()?;
+    let is_flat = r.bool()?;
+    let has_death = r.bool()?;
+
+    w.varint(dim_type);
+    w.string(&dimension);
+    w.i64(seed);
+    w.u8(game_type);
+    w.i8(prev_game_type);
+    w.bool(is_debug);
+    w.bool(is_flat);
+    w.bool(has_death);
+    if has_death {
+        let death_dim = r.string(256)?;
+        let death_pos = r.i64()?;
+        w.string(&death_dim);
+        w.i64(death_pos);
+    }
+    let portal_cooldown = r.varint()?;
+    w.varint(portal_cooldown);
+    // Sunrise 777 appends `sea_level: VarInt` (absent in 767).
+    w.varint(63);
+    Ok(dimension)
+}
+
+/// Translate `Login` (JoinGame) from 767 to 777.
+pub fn translate_login_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String)> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::with_capacity(payload.len() + 8);
+
+    w.i32(r.i32()?); // entity_id
+    w.bool(r.bool()?); // hardcore
+    let level_count = r.count(256)?;
+    w.varint(level_count as i32);
+    for _ in 0..level_count {
+        w.string(&r.string(256)?);
+    }
+    w.varint(r.varint()?); // max_players
+    w.varint(r.varint()?); // chunk_radius
+    w.varint(r.varint()?); // simulation_distance
+    w.bool(r.bool()?); // reduced_debug_info
+    w.bool(r.bool()?); // show_death_screen
+    w.bool(r.bool()?); // do_limited_crafting
+
+    let dimension = translate_spawn_info(&mut r, &mut w)?;
+    w.bool(r.bool()?); // enforces_secure_chat
+    Ok((w.data, dimension))
+}
+
+/// Translate `Respawn` from 767 to 777.
+pub fn translate_respawn_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String)> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::with_capacity(payload.len() + 8);
+    let dimension = translate_spawn_info(&mut r, &mut w)?;
+    w.u8(r.u8()?); // data_to_keep
+    Ok((w.data, dimension))
+}
+
+/// Translate `LevelChunkWithLight` from 767 to 777, remapping modded block state IDs
+/// through `remap` + `registry`.
+pub fn translate_chunk_with_light_767_to_777(
+    payload: &[u8],
+    section_count: usize,
+    block_global_bits: u8,
+    biome_global_bits: u8,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::with_capacity(payload.len() + 64);
+
+    w.i32(r.i32()?); // chunk_x
+    w.i32(r.i32()?); // chunk_z
+
+    // 767 heightmaps: NBT compound -> 777 heightmaps: VarInt count + (type_id: VarInt, longs: LongArray).
+    let heightmaps = read_nbt_heightmaps(&mut r)?;
+    let mut mapped_hm = Vec::with_capacity(heightmaps.len());
+    for (name, longs) in heightmaps {
+        let hm_id = match name.as_str() {
+            "WORLD_SURFACE_WG" => 0,
+            "WORLD_SURFACE" => 1,
+            "OCEAN_FLOOR_WG" => 2,
+            "OCEAN_FLOOR" => 3,
+            "MOTION_BLOCKING" => 4,
+            "MOTION_BLOCKING_NO_LEAVES" => 5,
+            _ => continue,
+        };
+        mapped_hm.push((hm_id, longs));
+    }
+    w.varint(mapped_hm.len() as i32);
+    for (hm_id, longs) in mapped_hm {
+        w.varint(hm_id);
+        w.long_array(&longs);
+    }
+
+    // Chunk sections byte buffer.
+    let raw_sections = r.byte_array(4 * 1024 * 1024)?;
+    let translated_sections = translate_chunk_sections(
+        &raw_sections,
+        section_count,
+        block_global_bits,
+        biome_global_bits,
+        remap,
+        registry,
+    )?;
+    w.byte_array(&translated_sections);
+
+    // Block entities (pass through).
+    let be_count = r.count(65536)?;
+    w.varint(be_count as i32);
+    for _ in 0..be_count {
+        w.u8(r.u8()?); // packed xz
+        w.i16(r.i16()?); // y
+        w.varint(r.varint()?); // type
+        let nbt = read_nbt_raw(&mut r)?;
+        w.bytes(nbt);
+    }
+
+    // Trailing light data (identical between 767 and 777).
+    w.bytes(r.rest());
+    Ok(w.data)
+}
+
+fn translate_chunk_sections(
+    raw: &[u8],
+    section_count: usize,
+    block_global_bits: u8,
+    biome_global_bits: u8,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(raw);
+    let mut w = Writer::with_capacity(raw.len());
+    for _ in 0..section_count {
+        if r.remaining() == 0 {
+            break;
+        }
+        w.i16(r.i16()?); // non-empty block count
+        translate_paletted_767_to_777(&mut r, &mut w, 4096, 4, 8, block_global_bits, Some((remap, registry)))?;
+        translate_paletted_767_to_777(&mut r, &mut w, 64, 1, 3, biome_global_bits, None)?;
+    }
+    Ok(w.data)
+}
+
+fn translate_paletted_767_to_777(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    entries: usize,
+    min_indirect: u8,
+    max_indirect: u8,
+    global_bits: u8,
+    block_remapper: Option<(&RemapTable, &BridgeRegistry)>,
+) -> WireResult<()> {
+    let bits = r.u8()?;
+    w.u8(bits);
+    if bits == 0 {
+        let single_val = r.varint()?;
+        let mapped = match block_remapper {
+            Some((remap, reg)) if single_val >= 0 => remap.remap_block_state(single_val as u32, reg) as i32,
+            _ => single_val,
+        };
+        w.varint(mapped);
+        // 767 has an explicit data-array length (0) after single-valued palette; 777 omits it.
+        let data_len = r.count(4096)?;
+        if data_len > 0 {
+            let _ = r.fixed_longs(data_len)?;
+        }
+        return Ok(());
+    }
+
+    let effective_bits = if bits <= max_indirect {
+        bits.max(min_indirect)
+    } else {
+        global_bits
+    };
+
+    if bits <= max_indirect {
+        let palette_len = r.count(65536)?;
+        w.varint(palette_len as i32);
+        for _ in 0..palette_len {
+            let id = r.varint()?;
+            let mapped = match block_remapper {
+                Some((remap, reg)) if id >= 0 => remap.remap_block_state(id as u32, reg) as i32,
+                _ => id,
+            };
+            w.varint(mapped);
+        }
+    }
+
+    let values_per_long = 64 / (effective_bits as usize);
+    let expected_longs = entries.div_ceil(values_per_long);
+    let data_len = r.count(65536)?;
+    let longs = r.fixed_longs(data_len)?;
+
+    // 777 omits the VarInt length prefix on paletted data arrays (length is computed from bits).
+    for i in 0..expected_longs {
+        w.i64(*longs.get(i).unwrap_or(&0));
+    }
+    Ok(())
+}
+
+/// Translate `BlockUpdate` (`767 -> 777`), remapping modded block state IDs.
+pub fn translate_block_update_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let state = r.varint()?;
+    let mapped = if state >= 0 {
+        remap.remap_block_state(state as u32, registry) as i32
+    } else {
+        state
+    };
+    let mut w = Writer::with_capacity(13);
+    w.i64(pos);
+    w.varint(mapped);
+    Ok(w.data)
+}
+
+/// Translate `SectionBlocksUpdate` (`767 -> 777`), remapping modded block state IDs.
+pub fn translate_section_blocks_update_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let section_pos = r.i64()?;
+    let count = r.count(4096)?;
+    let mut w = Writer::with_capacity(payload.len());
+    w.i64(section_pos);
+    w.varint(count as i32);
+    for _ in 0..count {
+        let entry = r.varlong()? as u64;
+        let local_pos = entry & 0xFFF;
+        let state = (entry >> 12) as u32;
+        let mapped = remap.remap_block_state(state, registry) as u64;
+        w.varlong(((mapped << 12) | local_pos) as i64);
+    }
+    Ok(w.data)
+}
+
+/// Translate `AddEntity` (`767 -> 777`), remapping modded entity type IDs and converting
+/// velocity to `LpVec3`.
+pub fn translate_add_entity_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let uuid = r.uuid()?;
+    let entity_type = r.varint()?;
+    let mapped_type = remap.remap_entity(entity_type, registry);
+    let x = r.f64()?;
+    let y = r.f64()?;
+    let z = r.f64()?;
+    let pitch = r.u8()?;
+    let yaw = r.u8()?;
+    let head_yaw = r.u8()?;
+    let data = r.varint()?;
+    let vx = f64::from(r.i16()?) / 8000.0;
+    let vy = f64::from(r.i16()?) / 8000.0;
+    let vz = f64::from(r.i16()?) / 8000.0;
+
+    let mut w = Writer::with_capacity(64);
+    w.varint(entity_id);
+    w.uuid(uuid);
+    w.varint(mapped_type);
+    w.f64(x);
+    w.f64(y);
+    w.f64(z);
+    w.lp_vec3([vx, vy, vz]);
+    w.u8(pitch);
+    w.u8(yaw);
+    w.u8(head_yaw);
+    w.varint(data);
+    Ok(w.data)
+}
+
+/// Translate `PlayerPosition` (`767 -> 777`: adds explicit delta velocity and puts teleport_id first).
+pub fn translate_player_position_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let x = r.f64()?;
+    let y = r.f64()?;
+    let z = r.f64()?;
+    let yaw = r.f32()?;
+    let pitch = r.f32()?;
+    let flags = r.u8()?;
+    let teleport_id = r.varint()?;
+
+    let mut w = Writer::with_capacity(64);
+    w.varint(teleport_id);
+    w.f64(x);
+    w.f64(y);
+    w.f64(z);
+    w.f64(0.0); // dx
+    w.f64(0.0); // dy
+    w.f64(0.0); // dz
+    w.f32(yaw);
+    w.f32(pitch);
+    w.i32(i32::from(flags));
+    Ok(w.data)
+}
+
+/// Translate `SetDefaultSpawnPosition` (`767 -> 777`: adds dimension ID + pitch).
+pub fn translate_default_spawn_767_to_777(
+    payload: &[u8],
+    dimension: &str,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let angle = r.f32()?;
+    let mut w = Writer::with_capacity(dimension.len() + 20);
+    w.string(dimension);
+    w.i64(pos);
+    w.f32(angle);
+    w.f32(0.0);
+    Ok(w.data)
+}
+
+/// Translate `SetTime` (`767 -> 777`: adds `tick_day_time: bool`).
+pub fn translate_set_time_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let game_time = r.i64()?;
+    let day_time = r.i64()?;
+    let tick_day_time = day_time >= 0;
+    let mut w = Writer::with_capacity(17);
+    w.i64(game_time);
+    w.i64(day_time.unsigned_abs() as i64);
+    w.bool(tick_day_time);
+    Ok(w.data)
+}
+
+/// Translate `SetEntityMotion` (`767 -> 777`: i16 fixed-point -> `LpVec3`).
+pub fn translate_set_entity_motion_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let vx = f64::from(r.i16()?) / 8000.0;
+    let vy = f64::from(r.i16()?) / 8000.0;
+    let vz = f64::from(r.i16()?) / 8000.0;
+    let mut w = Writer::with_capacity(16);
+    w.varint(entity_id);
+    w.lp_vec3([vx, vy, vz]);
+    Ok(w.data)
+}
+
+fn translate_move_entity_pos_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    Ok(payload.to_vec())
+}
+
+fn translate_move_entity_pos_rot_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    Ok(payload.to_vec())
+}
+
+fn translate_move_entity_rot_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    Ok(payload.to_vec())
+}
+
+fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let x = r.f64()?;
+    let y = r.f64()?;
+    let z = r.f64()?;
+    let yaw = r.u8()?;
+    let pitch = r.u8()?;
+    let on_ground = r.bool()?;
+
+    let mut w = Writer::with_capacity(64);
+    w.varint(entity_id);
+    w.f64(x);
+    w.f64(y);
+    w.f64(z);
+    w.f64(0.0);
+    w.f64(0.0);
+    w.f64(0.0);
+    w.f32(f32::from(yaw) * 360.0 / 256.0);
+    w.f32(f32::from(pitch) * 360.0 / 256.0);
+    w.i32(0); // relative flags
+    w.bool(on_ground);
+    Ok(w.data)
+}
+
+/// Translate `ContainerSetContent` (`767 -> 777`), remapping modded item IDs.
+pub fn translate_container_set_content_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let window_id = r.u8()?;
+    let state_id = r.varint()?;
+    let slot_count = r.count(256)?;
+
+    let mut w = Writer::with_capacity(payload.len());
+    w.varint(i32::from(window_id)); // 777 uses VarInt container_id
+    w.varint(state_id);
+    w.varint(slot_count as i32);
+    for _ in 0..slot_count {
+        translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
+    }
+    translate_slot_767_to_777(&mut r, &mut w, remap, registry)?; // carried item
+    Ok(w.data)
+}
+
+/// Translate `ContainerSetSlot` (`767 -> 777`), remapping modded item IDs.
+pub fn translate_container_set_slot_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let window_id = r.i8()?;
+    let state_id = r.varint()?;
+    let slot = r.i16()?;
+
+    let mut w = Writer::with_capacity(payload.len() + 4);
+    w.varint(i32::from(window_id)); // 777 uses VarInt container_id
+    w.varint(state_id);
+    w.i16(slot);
+    translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
+    Ok(w.data)
+}
+
+fn translate_slot_767_to_777(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
+    let count = r.varint()?;
+    if count <= 0 {
+        w.varint(0);
+        return Ok(());
+    }
+    let item_id = r.varint()?;
+    let mapped_item = remap.remap_item(item_id, registry);
+    let added = r.count(256)?;
+    let removed = r.count(256)?;
+
+    w.varint(count);
+    w.varint(mapped_item);
+    // Strip 767-specific data component patches (component IDs differ across 1.21.1 and 26.3)
+    // when emitting the clean 777 slot representation.
+    if added == 0 && removed == 0 {
+        w.varint(0);
+        w.varint(0);
+    } else {
+        // Consume remainder cleanly if component patches are present.
+        w.varint(0);
+        w.varint(0);
+        let _ = r.take_rest();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ChannelFlow, ChannelSpec};
+    use crate::translate::UpstreamTarget;
+    use std::sync::Arc;
+
+    #[test]
+    fn remaps_block_update_and_add_entity_and_container_slot() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper("create".into(), Arc::new(|_| Some(777)));
+        reg.register_item_mapper("create".into(), Arc::new(|_| Some(888)));
+        reg.register_entity_mapper("create".into(), Arc::new(|_| Some(99)));
+
+        let mut remap = RemapTable::new();
+        remap.record_block(30_000, "create:cogwheel".into());
+        remap.record_item(2_000, "create:wrench".into());
+        remap.record_entity(200, "create:contraption".into());
+
+        // BlockUpdate
+        let mut bw = Writer::new();
+        bw.i64(0x0011_2233_4455_6677);
+        bw.varint(30_000);
+        let out = translate_block_update_767_to_777(&bw.data, &remap, &reg).unwrap();
+        let mut br = Reader::new(&out);
+        assert_eq!(br.i64().unwrap(), 0x0011_2233_4455_6677);
+        assert_eq!(br.varint().unwrap(), 777);
+
+        // AddEntity
+        let mut ew = Writer::new();
+        ew.varint(42);
+        ew.uuid(0x1234);
+        ew.varint(200);
+        ew.f64(1.0);
+        ew.f64(64.0);
+        ew.f64(2.0);
+        ew.u8(0);
+        ew.u8(0);
+        ew.u8(0);
+        ew.varint(0);
+        ew.i16(0);
+        ew.i16(0);
+        ew.i16(0);
+        let eout = translate_add_entity_767_to_777(&ew.data, &remap, &reg).unwrap();
+        let mut er = Reader::new(&eout);
+        assert_eq!(er.varint().unwrap(), 42);
+        assert_eq!(er.uuid().unwrap(), 0x1234);
+        assert_eq!(er.varint().unwrap(), 99);
+
+        // ContainerSetSlot
+        let mut sw = Writer::new();
+        sw.i8(0); // window
+        sw.varint(1); // state
+        sw.i16(5); // slot
+        sw.varint(1); // count
+        sw.varint(2_000); // modded item id
+        sw.varint(0); // added components
+        sw.varint(0); // removed components
+        let sout = translate_container_set_slot_767_to_777(&sw.data, &remap, &reg).unwrap();
+        let mut sr = Reader::new(&sout);
+        assert_eq!(sr.varint().unwrap(), 0);
+        assert_eq!(sr.varint().unwrap(), 1);
+        assert_eq!(sr.i16().unwrap(), 5);
+        assert_eq!(sr.varint().unwrap(), 1);
+        assert_eq!(sr.varint().unwrap(), 888);
+    }
+
+    #[test]
+    fn dispatches_play_custom_payload_and_returns_c2s_reply() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_play_channel(
+            ChannelSpec::new("nf_demo:echo", "1", ChannelFlow::Bidirectional, true),
+            Arc::new(|_session, data, reply| {
+                reply.send("nf_demo:echo_reply", data);
+                PayloadAction::Handled
+            }),
+        );
+
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.state = ProtocolState::Play;
+
+        let mut pw = Writer::new();
+        pw.string("nf_demo:echo");
+        pw.bytes(b"ping-play");
+
+        let actions = translate_s2c(&mut ctx, s2c_767::CUSTOM_PAYLOAD, &pw.data, &reg).unwrap();
+        assert!(actions.forward.is_empty());
+        assert_eq!(actions.reply_to_sender.len(), 1);
+        assert_eq!(actions.reply_to_sender[0].0, c2s_767::CUSTOM_PAYLOAD);
+        let mut rr = Reader::new(&actions.reply_to_sender[0].1);
+        assert_eq!(rr.string(256).unwrap(), "nf_demo:echo_reply");
+        assert_eq!(rr.rest(), b"ping-play");
+    }
+
+    #[test]
+    fn translates_c2s_movement_flags_and_chat_packet_ids() {
+        let mut mw = Writer::new();
+        mw.f64(10.0);
+        mw.f64(64.0);
+        mw.f64(-5.0);
+        mw.u8(0x03); // on_ground + horizontal_collision
+
+        let m_act = translate_c2s(c2s_777::MOVE_PLAYER_POS, &mw.data).unwrap();
+        assert_eq!(m_act.forward[0].0, c2s_767::MOVE_PLAYER_POS);
+        assert_eq!(m_act.forward[0].1.len(), 25);
+        assert_eq!(m_act.forward[0].1[24], 1);
+
+        let chat = translate_c2s(c2s_777::CHAT, b"hello").unwrap();
+        assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hello".to_vec())]);
+    }
+}
