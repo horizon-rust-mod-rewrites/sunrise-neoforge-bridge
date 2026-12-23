@@ -1,0 +1,27 @@
+id = "sunrise_neoforge_bridge"
+name = "Sunrise NeoForge Bridge"
+version = "0.1.0"
+license = "MIT"
+description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Sunrise 26.3 (protocol 777) protocol bridge and extension API."
+authors = ["horizon-rust-mod-rewrites"]
+side = "client"
+
+[native]
+game = "26.3"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "join_server_address"
+target = "sunrise_client_lib::multiplayer::Screen::click"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/join_server_address.rs"
+bindings = [
+    { name = "screen", ty = "&mut Screen", value = "&mut *self" },
+    { name = "id", ty = "Option<u8>", value = "id" },
+    { name = "x", ty = "f32", value = "x" },
+    { name = "y", ty = "f32", value = "y" },
+    { name = "size", ty = "(f32, f32)", value = "size" },
+    { name = "saves", ty = "&Path", value = "saves" },
+]
