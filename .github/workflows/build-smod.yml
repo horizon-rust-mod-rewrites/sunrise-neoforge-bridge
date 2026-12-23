@@ -27,26 +27,46 @@ jobs:
         with:
           toolchain: "1.99.1"
 
-      - name: Cache Cargo and Sunrise SDK
-        uses: actions/cache@v4
+      - name: Restore cargo-sunrise-mod cache
+        id: cache-tool
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/bin/cargo-sunrise-mod
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            .sunrise
-            target
-          key: ${{ runner.os }}-smod-${{ hashFiles('rust-toolchain.toml', 'sunrise-mod.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-sunrise-mod-814d486-${{ hashFiles('rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-smod-
-          save-always: true
+            ${{ runner.os }}-cargo-sunrise-mod-814d486-
 
       - name: Install cargo-sunrise-mod
         run: |
           if ! command -v cargo-sunrise-mod >/dev/null 2>&1; then
             cargo install --git https://github.com/sunrise-org/sunrise --rev 814d486a73389a36d02a4e5b1e04e43edd13a439 --locked cargo-sunrise-mod
           fi
+
+      - name: Save cargo-sunrise-mod cache
+        if: steps.cache-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-sunrise-mod
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-sunrise-mod-814d486-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Cache Sunrise SDK and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            .sunrise
+            ~/.cache/sunrise-mod
+            target
+          key: ${{ runner.os }}-smod-build-${{ hashFiles('rust-toolchain.toml', 'sunrise-mod.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-smod-build-
 
       - name: Build sunrise_neoforge_bridge.smod
         run: cargo sunrise-mod build --verbose
