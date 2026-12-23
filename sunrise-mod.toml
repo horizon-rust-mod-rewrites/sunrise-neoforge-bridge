@@ -28,10 +28,10 @@ bindings = [
 
 [[native.mixin]]
 id = "ping_list_servers"
-target = "sunrise_client_lib::multiplayer::Screen::list"
+target = "sunrise_client_lib::multiplayer::Screen::buttons"
 kind = "HEAD"
-cancellable = true
+cancellable = false
 helper = "src/mixins/ping_list_servers.rs"
 bindings = [
-    { name = "saves", ty = "&Path", value = "saves" },
+    { name = "screen", ty = "&Screen", value = "self" },
 ]

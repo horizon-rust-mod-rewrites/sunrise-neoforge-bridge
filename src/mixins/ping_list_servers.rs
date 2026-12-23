@@ -1,35 +1,73 @@
-fn ping_list_servers(saves: &Path) -> ::core::ops::ControlFlow<Screen> {
-    let file = servers_file(saves);
-    let servers = servers::load(&file);
-    let has_bridge = servers
-        .iter()
-        .any(|s| mod_sunrise_neoforge_bridge::rewrite_join_address(&s.ip) != s.ip.as_str());
-    if !has_bridge {
-        return ::core::ops::ControlFlow::Continue(());
+fn ping_list_servers(screen: &Screen) {
+    let Screen::List {
+        servers,
+        pings,
+        icons,
+        ..
+    } = screen
+    else {
+        return;
+    };
+
+    type StateMap = HashMap<String, Ping>;
+    type Entry = (std::sync::Weak<Mutex<HashMap<String, Ping>>>, StateMap);
+    static BRIDGE_PINGS: std::sync::OnceLock<Mutex<Vec<Entry>>> = std::sync::OnceLock::new();
+
+    let state = BRIDGE_PINGS.get_or_init(|| Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(pings);
+    let mut to_spawn: Vec<(String, String)> = Vec::new();
+    let mut to_restore: Vec<(String, Ping)> = Vec::new();
+
+    {
+        let mut entries = state.lock().unwrap();
+        entries.retain(|(w, _)| w.strong_count() > 0);
+        let entry_idx = match entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
+            Some(i) => i,
+            None => {
+                entries.push((weak.clone(), HashMap::new()));
+                entries.len() - 1
+            }
+        };
+        let tracked = &mut entries[entry_idx].1;
+        let current = pings.lock().unwrap();
+
+        for s in servers {
+            let rewritten = mod_sunrise_neoforge_bridge::rewrite_join_address(&s.ip);
+            if rewritten == s.ip.as_str() {
+                continue;
+            }
+            match tracked.get(&s.ip) {
+                None => {
+                    tracked.insert(s.ip.clone(), Ping::Pinging);
+                    to_spawn.push((s.ip.clone(), rewritten.to_owned()));
+                }
+                Some(bridge_ping) => {
+                    // If the stock `sunrise-ping` thread overwrote our entry with
+                    // `Ping::Failed(...)` for the raw `nf://` address, restore ours.
+                    if matches!(current.get(&s.ip), Some(Ping::Failed(_)))
+                        && !matches!(bridge_ping, Ping::Failed(_))
+                    {
+                        to_restore.push((s.ip.clone(), bridge_ping.clone()));
+                    }
+                }
+            }
+        }
     }
 
-    let pings: Pings = Arc::default();
-    let icons: Icons = Arc::default();
-    let mut passthrough = Vec::new();
+    if !to_restore.is_empty() || !to_spawn.is_empty() {
+        let mut map = pings.lock().unwrap();
+        for (addr, ping) in to_restore {
+            map.insert(addr, ping);
+        }
+        for (addr, _) in &to_spawn {
+            map.insert(addr.clone(), Ping::Pinging);
+        }
+    }
 
-    for s in &servers {
-        let rewritten = mod_sunrise_neoforge_bridge::rewrite_join_address(&s.ip);
-        if rewritten == s.ip.as_str() {
-            passthrough.push(s.clone());
-            continue;
-        }
-        let address = s.ip.clone();
-        let ping_target = rewritten.to_owned();
-        pings.lock().unwrap().insert(address.clone(), Ping::Pinging);
-        let saved = s.icon.clone();
-        if let Some(pixels) = saved
-            .as_deref()
-            .and_then(crate::skins::base64_decode)
-            .and_then(|png| icon_pixels(&png))
-        {
-            icons.lock().unwrap().insert(address.clone(), pixels);
-        }
-        let (pings, icons, file) = (pings.clone(), icons.clone(), file.clone());
+    for (address, ping_target) in to_spawn {
+        let pings = pings.clone();
+        let icons = icons.clone();
+        let weak = weak.clone();
         let _ = std::thread::Builder::new()
             .name("sunrise-nf-ping".into())
             .spawn(move || {
@@ -55,16 +93,11 @@ fn ping_list_servers(saves: &Path) -> ::core::ops::ControlFlow<Screen> {
                             Text::translate("multiplayer.status.old", &[])
                         };
                         if let Some(png) = favicon_bytes(&json) {
-                            let encoded = crate::lan::base64(&png);
                             let pixels = icon_pixels(&png);
                             match &pixels {
                                 Some(p) => icons.lock().unwrap().insert(address.clone(), p.clone()),
                                 None => icons.lock().unwrap().remove(&address),
                             };
-                            let icon = valid_icon(&png).then_some(encoded);
-                            if icon != saved {
-                                save_icon(&file, &address, icon);
-                            }
                         }
                         if protocol == i64::from(sunrise_protocol::PROTOCOL_VERSION) {
                             Ping::Ok {
@@ -85,26 +118,14 @@ fn ping_list_servers(saves: &Path) -> ::core::ops::ControlFlow<Screen> {
                     }
                     Err(e) => Ping::Failed(e),
                 };
+
+                if let Some(state) = BRIDGE_PINGS.get() {
+                    let mut entries = state.lock().unwrap();
+                    if let Some((_, tracked)) = entries.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
+                        tracked.insert(address.clone(), result.clone());
+                    }
+                }
                 pings.lock().unwrap().insert(address, result);
             });
     }
-
-    if !passthrough.is_empty() {
-        ping_all(&passthrough, &pings, &icons, &file);
-    }
-
-    #[cfg(test)]
-    let lan = Scanner::for_tests(Vec::new());
-    #[cfg(not(test))]
-    let lan = Scanner::start();
-
-    ::core::ops::ControlFlow::Break(Screen::List {
-        servers,
-        selected: None,
-        pings,
-        icons,
-        lan,
-        scroll: crate::ui::Scroll::default(),
-        held: None,
-    })
 }

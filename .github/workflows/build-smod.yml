@@ -40,6 +40,7 @@ jobs:
           key: ${{ runner.os }}-smod-${{ hashFiles('rust-toolchain.toml', 'sunrise-mod.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-smod-
+          save-always: true
 
       - name: Install cargo-sunrise-mod
         run: |
