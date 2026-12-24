@@ -467,7 +467,7 @@ pub fn parse_frozen_registry_snapshot(bytes: &[u8], remap: &mut RemapTable) -> W
             continue;
         }
         match registry_name.as_str() {
-            "minecraft:block" => remap.record_block(numeric_id as u32, entry_name),
+            "minecraft:block" => remap.record_block_registry(numeric_id as u32, entry_name),
             "minecraft:item" => remap.record_item(numeric_id, entry_name),
             "minecraft:entity_type" => remap.record_entity(numeric_id, entry_name),
             _ => {}
