@@ -611,13 +611,94 @@ fn read_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: usize) -> WireResult<Nbt
     }
 }
 
-/// Write a plain-string network NBT text component (TAG_String root).
-pub fn write_nbt_text(w: &mut Writer, text: &str) {
-    let bytes = text.as_bytes();
+fn nbt_tag_id(val: &NbtValue) -> u8 {
+    match val {
+        NbtValue::End => 0,
+        NbtValue::Byte(_) => 1,
+        NbtValue::Short(_) => 2,
+        NbtValue::Int(_) => 3,
+        NbtValue::Long(_) => 4,
+        NbtValue::Float(_) => 5,
+        NbtValue::Double(_) => 6,
+        NbtValue::ByteArray(_) => 7,
+        NbtValue::String(_) => 8,
+        NbtValue::List(_) => 9,
+        NbtValue::Compound(_) => 10,
+        NbtValue::IntArray(_) => 11,
+        NbtValue::LongArray(_) => 12,
+    }
+}
+
+fn write_nbt_string(w: &mut Writer, s: &str) {
+    let bytes = s.as_bytes();
     let len = bytes.len().min(u16::MAX as usize);
-    w.u8(8); // TAG_String
     w.u16(len as u16);
     w.bytes(&bytes[..len]);
+}
+
+/// Write an unnamed root network NBT value (companion to [`read_nbt_value`]).
+pub fn write_nbt_value(w: &mut Writer, val: &NbtValue) {
+    let tag = nbt_tag_id(val);
+    w.u8(tag);
+    if tag != 0 {
+        write_nbt_payload(w, val);
+    }
+}
+
+fn write_nbt_payload(w: &mut Writer, val: &NbtValue) {
+    match val {
+        NbtValue::End => {}
+        NbtValue::Byte(v) => w.i8(*v),
+        NbtValue::Short(v) => w.i16(*v),
+        NbtValue::Int(v) => w.i32(*v),
+        NbtValue::Long(v) => w.i64(*v),
+        NbtValue::Float(v) => w.f32(*v),
+        NbtValue::Double(v) => w.f64(*v),
+        NbtValue::ByteArray(arr) => {
+            w.i32(arr.len() as i32);
+            w.bytes(arr);
+        }
+        NbtValue::String(s) => write_nbt_string(w, s),
+        NbtValue::List(items) => {
+            if items.is_empty() {
+                w.u8(0); // TAG_End element type for empty list
+                w.i32(0);
+            } else {
+                let elem_tag = nbt_tag_id(&items[0]);
+                w.u8(elem_tag);
+                w.i32(items.len() as i32);
+                for item in items {
+                    write_nbt_payload(w, item);
+                }
+            }
+        }
+        NbtValue::Compound(map) => {
+            for (name, child) in map {
+                w.u8(nbt_tag_id(child));
+                write_nbt_string(w, name);
+                write_nbt_payload(w, child);
+            }
+            w.u8(0); // TAG_End
+        }
+        NbtValue::IntArray(arr) => {
+            w.i32(arr.len() as i32);
+            for &v in arr {
+                w.i32(v);
+            }
+        }
+        NbtValue::LongArray(arr) => {
+            w.i32(arr.len() as i32);
+            for &v in arr {
+                w.i64(v);
+            }
+        }
+    }
+}
+
+/// Write a plain-string network NBT text component (TAG_String root).
+pub fn write_nbt_text(w: &mut Writer, text: &str) {
+    w.u8(8); // TAG_String
+    write_nbt_string(w, text);
 }
 
 /// Read a VarInt directly from a blocking stream.
@@ -765,5 +846,40 @@ mod tests {
         let mut r = Reader::new(&w.data);
         let val = read_nbt_value(&mut r).unwrap();
         assert_eq!(val.to_plain_text(), "hello bridge");
+    }
+
+    #[test]
+    fn nbt_value_round_trips_all_types() {
+        let mut inner = BTreeMap::new();
+        inner.insert("nested_str".to_owned(), NbtValue::String("ok".to_owned()));
+
+        let mut root = BTreeMap::new();
+        root.insert("b".to_owned(), NbtValue::Byte(-5));
+        root.insert("s".to_owned(), NbtValue::Short(1234));
+        root.insert("i".to_owned(), NbtValue::Int(-987654));
+        root.insert("l".to_owned(), NbtValue::Long(0x0102_0304_0506_0708));
+        root.insert("f".to_owned(), NbtValue::Float(1.5));
+        root.insert("d".to_owned(), NbtValue::Double(-3.25));
+        root.insert("ba".to_owned(), NbtValue::ByteArray(vec![1, 2, 3]));
+        root.insert("str".to_owned(), NbtValue::String("minecraft:amethyst".to_owned()));
+        root.insert("empty_list".to_owned(), NbtValue::List(vec![]));
+        root.insert(
+            "list".to_owned(),
+            NbtValue::List(vec![
+                NbtValue::String("a".to_owned()),
+                NbtValue::String("b".to_owned()),
+            ]),
+        );
+        root.insert("compound".to_owned(), NbtValue::Compound(inner));
+        root.insert("ia".to_owned(), NbtValue::IntArray(vec![10, -20, 30]));
+        root.insert("la".to_owned(), NbtValue::LongArray(vec![100, -200]));
+
+        let original = NbtValue::Compound(root);
+        let mut w = Writer::new();
+        write_nbt_value(&mut w, &original);
+        let mut r = Reader::new(&w.data);
+        let decoded = read_nbt_value(&mut r).unwrap();
+        assert_eq!(decoded, original);
+        assert_eq!(r.remaining(), 0);
     }
 }
