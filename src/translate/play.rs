@@ -7,7 +7,7 @@ use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
 use crate::translate::{ConnectionTranslator, ProtocolState, TranslationActions};
-use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireResult, Writer};
+use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireError, WireResult, Writer};
 
 /// MC 1.21.1 (protocol 767) Clientbound Play packet IDs.
 pub mod s2c_767 {
@@ -805,8 +805,8 @@ fn translate_paletted_767_to_777(
     block_remapper: Option<(&RemapTable, &BridgeRegistry)>,
 ) -> WireResult<()> {
     let bits = r.u8()?;
-    w.u8(bits);
     if bits == 0 {
+        w.u8(0);
         let single_val = r.varint()?;
         let mapped = match block_remapper {
             Some((remap, reg)) if single_val >= 0 => remap.remap_block_state(single_val as u32, reg) as i32,
@@ -821,13 +821,8 @@ fn translate_paletted_767_to_777(
         return Ok(());
     }
 
-    let effective_bits = if bits <= max_indirect {
-        bits.max(min_indirect)
-    } else {
-        global_bits
-    };
-
     if bits <= max_indirect {
+        w.u8(bits);
         let palette_len = r.count(65536)?;
         w.varint(palette_len as i32);
         for _ in 0..palette_len {
@@ -838,16 +833,84 @@ fn translate_paletted_767_to_777(
             };
             w.varint(mapped);
         }
+
+        let effective_bits = bits.max(min_indirect);
+        let values_per_long = 64 / (effective_bits as usize);
+        let expected_longs = entries.div_ceil(values_per_long);
+        let data_len = r.count(65536)?;
+        let longs = r.fixed_longs(data_len)?;
+
+        // 777 omits the VarInt length prefix on paletted data arrays (length is computed from bits).
+        for i in 0..expected_longs {
+            w.i64(*longs.get(i).unwrap_or(&0));
+        }
+        return Ok(());
     }
 
-    let values_per_long = 64 / (effective_bits as usize);
-    let expected_longs = entries.div_ceil(values_per_long);
+    // Direct (global) palette: `bits > max_indirect`.
+    if bits > 64 {
+        return Err(WireError::LimitExceeded("paletted container bits > 64"));
+    }
+
     let data_len = r.count(65536)?;
     let longs = r.fixed_longs(data_len)?;
 
-    // 777 omits the VarInt length prefix on paletted data arrays (length is computed from bits).
-    for i in 0..expected_longs {
-        w.i64(*longs.get(i).unwrap_or(&0));
+    // For block sections, Sunrise 777 uses `global_bits` (15) and modded block state IDs must
+    // be remapped into Sunrise's vanilla range. For biome sections, the synced biome registry
+    // matches `RegistryData`, so `dst_bits` uses `global_bits.max(bits)` to avoid undersizing.
+    let dst_bits = if block_remapper.is_some() {
+        global_bits.max(max_indirect + 1)
+    } else {
+        global_bits.max(bits)
+    };
+    if dst_bits == 0 || dst_bits > 64 {
+        return Err(WireError::LimitExceeded("invalid destination paletted bits"));
+    }
+
+    w.u8(dst_bits);
+    let dst_values_per_long = 64 / (dst_bits as usize);
+    let expected_longs = entries.div_ceil(dst_values_per_long);
+
+    if block_remapper.is_none() && bits == dst_bits {
+        for i in 0..expected_longs {
+            w.i64(*longs.get(i).unwrap_or(&0));
+        }
+        return Ok(());
+    }
+
+    // Unpack at the server's `bits`, optionally remap block state IDs, and repack at `dst_bits`.
+    let src_bits = bits as usize;
+    let src_values_per_long = 64 / src_bits;
+    let src_mask = if src_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << src_bits) - 1
+    };
+
+    let dst_bits_usize = dst_bits as usize;
+    let dst_mask = if dst_bits_usize == 64 {
+        u64::MAX
+    } else {
+        (1u64 << dst_bits_usize) - 1
+    };
+
+    let mut out_longs = vec![0u64; expected_longs];
+    for idx in 0..entries {
+        let src_long_idx = idx / src_values_per_long;
+        let src_bit_offset = (idx % src_values_per_long) * src_bits;
+        let raw_val = ((longs.get(src_long_idx).copied().unwrap_or(0) as u64) >> src_bit_offset)
+            & src_mask;
+        let mapped_val = match block_remapper {
+            Some((remap, reg)) => u64::from(remap.remap_block_state(raw_val as u32, reg)),
+            None => raw_val,
+        };
+        let dst_long_idx = idx / dst_values_per_long;
+        let dst_bit_offset = (idx % dst_values_per_long) * dst_bits_usize;
+        out_longs[dst_long_idx] |= (mapped_val & dst_mask) << dst_bit_offset;
+    }
+
+    for long in out_longs {
+        w.i64(long as i64);
     }
     Ok(())
 }
@@ -1041,6 +1104,11 @@ fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
 }
 
 /// Translate `ContainerSetContent` (`767 -> 777`), remapping modded item IDs.
+///
+/// Because 1.21.1 (`767`) data component patches are not length-prefixed per slot (and modded
+/// servers can emit custom component types), encountering a slot with `added > 0` components
+/// consumes the remainder of the buffer and pads all remaining slots (plus the carried slot)
+/// with empty `0` slots so multi-slot packets never trigger a fatal `UnexpectedEof`.
 pub fn translate_container_set_content_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
@@ -1055,10 +1123,19 @@ pub fn translate_container_set_content_767_to_777(
     w.varint(i32::from(window_id)); // 777 uses VarInt container_id
     w.varint(state_id);
     w.varint(slot_count as i32);
+    let mut synced = true;
     for _ in 0..slot_count {
-        translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
+        if synced {
+            synced = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
+        } else {
+            w.varint(0);
+        }
     }
-    translate_slot_767_to_777(&mut r, &mut w, remap, registry)?; // carried item
+    if synced {
+        let _ = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?; // carried item
+    } else {
+        w.varint(0);
+    }
     Ok(w.data)
 }
 
@@ -1077,20 +1154,24 @@ pub fn translate_container_set_slot_767_to_777(
     w.varint(i32::from(window_id)); // 777 uses VarInt container_id
     w.varint(state_id);
     w.i16(slot);
-    translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
+    let _ = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
     Ok(w.data)
 }
 
+/// Translate one 767 slot into 777 format.
+///
+/// Returns `Ok(true)` if the reader remains aligned at the next slot boundary, or `Ok(false)`
+/// if unskippable `added > 0` component patches forced draining the remaining buffer.
 fn translate_slot_767_to_777(
     r: &mut Reader<'_>,
     w: &mut Writer,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<()> {
+) -> WireResult<bool> {
     let count = r.varint()?;
     if count <= 0 {
         w.varint(0);
-        return Ok(());
+        return Ok(true);
     }
     let item_id = r.varint()?;
     let mapped_item = remap.remap_item(item_id, registry);
@@ -1101,16 +1182,21 @@ fn translate_slot_767_to_777(
     w.varint(mapped_item);
     // Strip 767-specific data component patches (component IDs differ across 1.21.1 and 26.3)
     // when emitting the clean 777 slot representation.
-    if added == 0 && removed == 0 {
-        w.varint(0);
-        w.varint(0);
+    w.varint(0);
+    w.varint(0);
+    if added == 0 {
+        // Removed component patches are plain VarInt component type IDs, so we can skip them
+        // cleanly and keep parsing subsequent slots in multi-slot packets.
+        for _ in 0..removed {
+            let _ = r.varint()?;
+        }
+        Ok(true)
     } else {
-        // Consume remainder cleanly if component patches are present.
-        w.varint(0);
-        w.varint(0);
+        // Added component payloads are unframed and may use modded DataComponentTypes; drain
+        // the remainder and let multi-slot callers pad trailing slots with empty (0) entries.
         let _ = r.take_rest();
+        Ok(false)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1292,5 +1378,145 @@ mod tests {
         assert_eq!(tr.f32().unwrap(), 0.0);
         assert_eq!(tr.f32().unwrap(), 0.0);
         assert_eq!(tr.remaining(), 0);
+    }
+
+    #[test]
+    fn container_set_content_handles_removed_and_added_component_patches_without_eof() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_item_mapper("create".into(), Arc::new(|_| Some(888)));
+        let mut remap = RemapTable::new();
+        remap.record_item(2_000, "create:wrench".into());
+
+        // 4 inventory slots + 1 carried slot:
+        // slot 0: plain modded item
+        // slot 1: removed-only component patches (stays aligned!)
+        // slot 2: plain item after removed-only slot (still translated!)
+        // slot 3: added component patch with arbitrary modded bytes (drains rest, pads carried)
+        let mut pw = Writer::new();
+        pw.u8(0); // window_id
+        pw.varint(7); // state_id
+        pw.varint(4); // slot_count
+
+        // slot 0
+        pw.varint(1);
+        pw.varint(2_000);
+        pw.varint(0);
+        pw.varint(0);
+
+        // slot 1 (added = 0, removed = 2)
+        pw.varint(3);
+        pw.varint(10);
+        pw.varint(0);
+        pw.varint(2);
+        pw.varint(12); // removed component id 1
+        pw.varint(15); // removed component id 2
+
+        // slot 2 (plain item)
+        pw.varint(5);
+        pw.varint(42);
+        pw.varint(0);
+        pw.varint(0);
+
+        // slot 3 (added = 1, removed = 0 + arbitrary unframed payload + trailing carried slot)
+        pw.varint(1);
+        pw.varint(2_000);
+        pw.varint(1);
+        pw.varint(0);
+        pw.bytes(&[0x03, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+
+        let out = translate_container_set_content_767_to_777(&pw.data, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 0); // window_id
+        assert_eq!(r.varint().unwrap(), 7); // state_id
+        assert_eq!(r.varint().unwrap(), 4); // slot_count
+
+        // slot 0
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 888);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // slot 1
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 10);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // slot 2 (survived after removed-only slot 1)
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // slot 3 (item emitted with stripped components)
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 888);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // carried slot (padded empty)
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn direct_palette_biomes_and_modded_16bit_blocks_translate_without_desync() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper("create".into(), Arc::new(|_| Some(1234)));
+        let mut remap = RemapTable::new();
+        remap.record_block(35_000, "create:brass_casing".into());
+
+        // Build 1 chunk section:
+        // - Blocks: 16-bit direct palette (4 values/long -> 1024 longs) with vanilla id 1 and modded id 35_000.
+        // - Biomes: 7-bit direct palette (9 values/long -> 8 longs for 64 biomes) with biome ids 0..64.
+        let mut sec = Writer::new();
+        sec.i16(4096); // non-empty block count
+
+        // Blocks direct palette (16 bits)
+        sec.u8(16);
+        let mut block_longs = vec![0u64; 1024];
+        for idx in 0..4096usize {
+            let val: u64 = if idx % 2 == 0 { 1 } else { 35_000 };
+            block_longs[idx / 4] |= val << ((idx % 4) * 16);
+        }
+        sec.varint(block_longs.len() as i32);
+        for l in &block_longs {
+            sec.i64(*l as i64);
+        }
+
+        // Biomes direct palette (7 bits -> 64 / 7 = 9 values/long -> 8 longs)
+        sec.u8(7);
+        let mut biome_longs = vec![0u64; 8];
+        for idx in 0..64usize {
+            let val = (idx + 60) as u64; // > 64 biomes!
+            biome_longs[idx / 9] |= val << ((idx % 9) * 7);
+        }
+        sec.varint(biome_longs.len() as i32);
+        for l in &biome_longs {
+            sec.i64(*l as i64);
+        }
+
+        // Even with stale biome_global_bits = 6, 7-bit biome palette must not truncate to 7 longs.
+        let out = translate_chunk_sections(&sec.data, 1, 15, 7, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.i16().unwrap(), 4096);
+
+        // Blocks: repacked to 15 bits (1024 longs, no length prefix in 777)
+        assert_eq!(r.u8().unwrap(), 15);
+        let out_block_longs = r.fixed_longs(1024).unwrap();
+        for idx in 0..4096usize {
+            let val = ((out_block_longs[idx / 4] as u64) >> ((idx % 4) * 15)) & ((1 << 15) - 1);
+            let expected = if idx % 2 == 0 { 1 } else { 1234 };
+            assert_eq!(val, expected, "mismatch at block index {idx}");
+        }
+
+        // Biomes: 7 bits (8 longs, no length prefix in 777)
+        assert_eq!(r.u8().unwrap(), 7);
+        let out_biome_longs = r.fixed_longs(8).unwrap();
+        assert_eq!(
+            out_biome_longs.iter().map(|&v| v as u64).collect::<Vec<_>>(),
+            biome_longs
+        );
+        assert_eq!(r.remaining(), 0);
     }
 }
