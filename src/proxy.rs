@@ -2,13 +2,13 @@
 //! clients to NeoForge 1.21.1 (`21.1.248`, protocol `767`) servers.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::api::{global_registry, ChannelSpec, SessionInfo};
+use crate::api::{global_registry, ChannelFlow, ChannelSpec, SessionInfo};
 use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
 use crate::wire::{decode_raw_frame, read_raw_frame, write_frame};
 
@@ -239,6 +239,22 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             if let Ok(mut store) = probed_channels_store().lock() {
                 let entry = store.entry(server_addr.clone()).or_default();
                 merge_probed_channels(entry, &actions.probed_channels);
+                let (mut sb, mut cb, mut bi) = (0usize, 0usize, 0usize);
+                for ch in entry.iter() {
+                    match ch.flow {
+                        ChannelFlow::Serverbound => sb += 1,
+                        ChannelFlow::Clientbound => cb += 1,
+                        _ => bi += 1,
+                    }
+                }
+                eprintln!(
+                    "[nf-bridge] cached {} probed channel(s) for {} (serverbound={}, clientbound={}, bidirectional={})",
+                    entry.len(),
+                    server_addr,
+                    sb,
+                    cb,
+                    bi
+                );
             }
         }
 
@@ -261,6 +277,12 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         }
 
         if actions.disconnect_reason.is_some() {
+            if let Ok(mut w) = client_writer.lock() {
+                let _ = w.flush();
+                let _ = w.shutdown(Shutdown::Write);
+            }
+            let _ = server_writer.lock().unwrap().shutdown(Shutdown::Both);
+            thread::sleep(Duration::from_millis(50));
             break;
         }
     }

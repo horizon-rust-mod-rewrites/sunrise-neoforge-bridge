@@ -698,6 +698,7 @@ pub fn decode_raw_frame(
 }
 
 /// Read and decode a single framed Minecraft packet from `stream`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_frame<R: Read>(
     stream: &mut R,
     compression_threshold: Option<i32>,

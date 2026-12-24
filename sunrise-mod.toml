@@ -1,6 +1,6 @@
 id = "sunrise_neoforge_bridge"
 name = "Sunrise NeoForge Bridge"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Sunrise 26.3 (protocol 777) protocol bridge and extension API."
 authors = ["horizon-rust-mod-rewrites"]
