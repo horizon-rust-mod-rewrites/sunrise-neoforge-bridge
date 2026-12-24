@@ -25,6 +25,16 @@ fn probed_channels_store() -> &'static Mutex<HashMap<String, Vec<ChannelSpec>>> 
     PROBED_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn merge_probed_channels(entry: &mut Vec<ChannelSpec>, probed: &[ChannelSpec]) {
+    for ch in probed {
+        if let Some(existing) = entry.iter_mut().find(|existing| existing.id == ch.id) {
+            *existing = ch.clone();
+        } else {
+            entry.push(ch.clone());
+        }
+    }
+}
+
 /// Resolve whether `address` should be intercepted by the NeoForge bridge.
 ///
 /// Matches `nf://<host>[:port]` (case-insensitive) or any custom matcher registered via
@@ -228,11 +238,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         if !actions.probed_channels.is_empty() {
             if let Ok(mut store) = probed_channels_store().lock() {
                 let entry = store.entry(server_addr.clone()).or_default();
-                for ch in &actions.probed_channels {
-                    if !entry.iter().any(|existing| existing.id == ch.id) {
-                        entry.push(ch.clone());
-                    }
-                }
+                merge_probed_channels(entry, &actions.probed_channels);
             }
         }
 
@@ -477,5 +483,41 @@ mod tests {
 
         drop(client);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn merge_probed_channels_updates_existing_flow_and_version() {
+        use crate::api::ChannelFlow;
+
+        let mut cache = vec![ChannelSpec::new(
+            "create:toolbox_dispose_all",
+            "1",
+            ChannelFlow::Bidirectional,
+            true,
+        )];
+
+        let refined = vec![
+            ChannelSpec::new(
+                "create:toolbox_dispose_all",
+                "6.0.10",
+                ChannelFlow::Serverbound,
+                true,
+            ),
+            ChannelSpec::new(
+                "sable:stop_tracking_sub_level",
+                "1",
+                ChannelFlow::Clientbound,
+                true,
+            ),
+        ];
+
+        merge_probed_channels(&mut cache, &refined);
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].id, "create:toolbox_dispose_all");
+        assert_eq!(cache[0].version, "6.0.10");
+        assert_eq!(cache[0].flow, ChannelFlow::Serverbound);
+        assert_eq!(cache[1].id, "sable:stop_tracking_sub_level");
+        assert_eq!(cache[1].flow, ChannelFlow::Clientbound);
     }
 }
