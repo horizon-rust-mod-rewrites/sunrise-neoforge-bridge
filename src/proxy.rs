@@ -461,8 +461,10 @@ mod tests {
             assert_eq!(r.string(32767).unwrap(), chan);
             assert_eq!(r.rest(), b"ok:nonce42");
 
-            // 7. Send FinishConfiguration (0x03).
+            // 7. Send FinishConfiguration (0x03) and wait for client ack before closing socket.
             wire::write_frame(&mut sock, 0x03, &[], None).unwrap();
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x03);
         });
 
         let nf_addr = format!("nf://127.0.0.1:{server_port}");
@@ -509,6 +511,7 @@ mod tests {
         assert_eq!(id, 0x01);
         let (id, _fin) = wire::read_frame(&mut client, None).unwrap();
         assert_eq!(id, 0x03);
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
 
         drop(client);
         server_thread.join().unwrap();
@@ -546,8 +549,10 @@ mod tests {
             assert_eq!(id, 0x03);
             assert!(ack.is_empty());
 
-            // Send compressed FinishConfiguration (0x03).
+            // Send compressed FinishConfiguration (0x03) and wait for client ack before closing socket.
             wire::write_frame(&mut sock, 0x03, &[], Some(256)).unwrap();
+            let (id, _) = wire::read_frame(&mut sock, Some(256)).unwrap();
+            assert_eq!(id, 0x03);
         });
 
         let nf_addr = format!("nf://127.0.0.1:{server_port}");
@@ -590,6 +595,7 @@ mod tests {
         assert_eq!(id, 0x01);
         let (id, _fin) = wire::read_frame(&mut client, Some(256)).unwrap();
         assert_eq!(id, 0x03);
+        wire::write_frame(&mut client, 0x03, &[], Some(256)).unwrap();
 
         drop(client);
         server_thread.join().unwrap();

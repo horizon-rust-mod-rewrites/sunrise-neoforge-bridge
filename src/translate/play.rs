@@ -969,7 +969,7 @@ fn translate_paletted_767_to_777(
     let data_len = r.count(65536)?;
     let longs = r.fixed_longs(data_len)?;
 
-    // For block sections, Sunrise 777 uses `global_bits` (15) and modded block state IDs must
+    // For block sections, Sunrise 777 uses `global_bits` (16) and modded block state IDs must
     // be remapped into Sunrise's vanilla range. For biome sections, the synced biome registry
     // matches `RegistryData`, so `dst_bits` uses `global_bits.max(bits)` to avoid undersizing.
     let dst_bits = if block_remapper.is_some() {
@@ -1365,7 +1365,7 @@ mod tests {
         reg.register_entity_mapper("create".into(), Arc::new(|_| Some(99)));
 
         let mut remap = RemapTable::new();
-        remap.record_block(30_000, "create:cogwheel".into());
+        remap.record_block_state(30_000, "create:cogwheel".into());
         remap.record_item(2_000, "create:wrench".into());
         remap.record_entity(200, "create:contraption".into());
 
@@ -1593,9 +1593,9 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 0);
 
-        // slot 2 (survived after removed-only slot 1)
+        // slot 2 (survived after removed-only slot 1; vanilla item 42 maps to 69 in 26.3)
         assert_eq!(r.varint().unwrap(), 5);
-        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 69);
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 0);
 
@@ -1613,12 +1613,14 @@ mod tests {
     #[test]
     fn direct_palette_biomes_and_modded_16bit_blocks_translate_without_desync() {
         let mut reg = BridgeRegistry::new();
-        reg.register_block_mapper("create".into(), Arc::new(|_| Some(1234)));
+        // Target a Sunrise 26.3 block state ID >= 32_768 to verify 16-bit direct packing does not truncate.
+        reg.register_block_mapper("create".into(), Arc::new(|_| Some(35_724)));
         let mut remap = RemapTable::new();
-        remap.record_block(35_000, "create:brass_casing".into());
+        remap.record_block_state(35_000, "create:brass_casing".into());
 
         // Build 1 chunk section:
-        // - Blocks: 16-bit direct palette (4 values/long -> 1024 longs) with vanilla id 1 and modded id 35_000.
+        // - Blocks: 16-bit direct palette (4 values/long -> 1024 longs) with vanilla 767 dandelion (2_075 -> 3_813)
+        //   and modded id 35_000 (-> 35_724).
         // - Biomes: 7-bit direct palette (9 values/long -> 8 longs for 64 biomes) with biome ids 0..64.
         let mut sec = Writer::new();
         sec.i16(4096); // non-empty block count
@@ -1627,7 +1629,7 @@ mod tests {
         sec.u8(16);
         let mut block_longs = vec![0u64; 1024];
         for idx in 0..4096usize {
-            let val: u64 = if idx % 2 == 0 { 1 } else { 35_000 };
+            let val: u64 = if idx % 2 == 0 { 2_075 } else { 35_000 };
             block_longs[idx / 4] |= val << ((idx % 4) * 16);
         }
         sec.varint(block_longs.len() as i32);
@@ -1647,18 +1649,25 @@ mod tests {
             sec.i64(*l as i64);
         }
 
-        // Even with stale biome_global_bits = 6, 7-bit biome palette must not truncate to 7 longs.
-        let out = translate_chunk_sections(&sec.data, 1, 15, 7, &remap, &reg).unwrap();
+        let out = translate_chunk_sections(
+            &sec.data,
+            1,
+            crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
+            7,
+            &remap,
+            &reg,
+        )
+        .unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.i16().unwrap(), 4096);
         assert_eq!(r.i16().unwrap(), 0); // fluids
 
-        // Blocks: repacked to 15 bits (1024 longs, no length prefix in 777)
-        assert_eq!(r.u8().unwrap(), 15);
+        // Blocks: packed at Sunrise 26.3's 16-bit width (1024 longs, no length prefix in 777)
+        assert_eq!(r.u8().unwrap(), 16);
         let out_block_longs = r.fixed_longs(1024).unwrap();
         for idx in 0..4096usize {
-            let val = ((out_block_longs[idx / 4] as u64) >> ((idx % 4) * 15)) & ((1 << 15) - 1);
-            let expected = if idx % 2 == 0 { 1 } else { 1234 };
+            let val = ((out_block_longs[idx / 4] as u64) >> ((idx % 4) * 16)) & ((1 << 16) - 1);
+            let expected = if idx % 2 == 0 { 3_813 } else { 35_724 };
             assert_eq!(val, expected, "mismatch at block index {idx}");
         }
 
