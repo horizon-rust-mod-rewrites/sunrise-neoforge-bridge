@@ -170,7 +170,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 break;
             };
 
-            let (actions, entered_play) = {
+            let (actions, entered_play, client_guard) = {
                 let mut tr = c2s_translator.lock().unwrap();
                 let prev = tr.state;
                 let Ok(actions) = tr.translate_c2s(packet_id, &payload) else {
@@ -181,19 +181,28 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 } else {
                     None
                 };
-                (actions, entered)
+                // Acquire `c2s_client_writer` before releasing `tr` when replying directly to
+                // the client (e.g. `sunrise:payloads` Offer echo) so the S2C thread cannot
+                // overtake it with a subsequent `FinishConfiguration`.
+                let guard = if !actions.reply_to_sender.is_empty() {
+                    Some(c2s_client_writer.lock().unwrap())
+                } else {
+                    None
+                };
+                (actions, entered, guard)
             };
 
             let current_threshold = *c2s_compression.lock().unwrap();
+            if let Some(mut w) = client_guard {
+                for (rep_id, rep_payload) in actions.reply_to_sender {
+                    if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
+                        break 'c2s;
+                    }
+                }
+            }
             for (fwd_id, fwd_payload) in actions.forward {
                 let mut w = c2s_server_writer.lock().unwrap();
                 if write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold).is_err() {
-                    break 'c2s;
-                }
-            }
-            for (rep_id, rep_payload) in actions.reply_to_sender {
-                let mut w = c2s_client_writer.lock().unwrap();
-                if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
                     break 'c2s;
                 }
             }
@@ -541,5 +550,115 @@ mod tests {
         assert_eq!(cache[0].flow, ChannelFlow::Serverbound);
         assert_eq!(cache[1].id, "sable:stop_tracking_sub_level");
         assert_eq!(cache[1].flow, ChannelFlow::Clientbound);
+    }
+
+    #[test]
+    fn end_to_end_tcp_proxy_mirrors_sunrise_payloads_and_orders_finish_configuration() {
+        use crate::translate::configuration::SUNRISE_PAYLOADS_CHANNEL;
+        use crate::wire::{self, Reader, Writer};
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+            // 1. Handshake + LoginHello
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+
+            // 2. Send 767 LoginFinished
+            let mut lf = Writer::new();
+            lf.bytes(&[0x33; 16]);
+            lf.string("PayloadTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, None).unwrap();
+
+            // 3. Expect LoginAcknowledged (0x03)
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x03);
+
+            // 4. Send FinishConfiguration immediately (before client completes sunrise:payloads).
+            // Give the client thread a tiny moment to send its Query first so FinishConfiguration
+            // exercises the hold-and-release path.
+            thread::sleep(Duration::from_millis(50));
+            wire::write_frame(&mut sock, 0x03, &[], None).unwrap();
+
+            // 5. Server must NEVER receive sunrise:payloads; next packet from client is FinishConfiguration ack (0x03).
+            let (id, _) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x03);
+        });
+
+        let nf_addr = format!("nf://127.0.0.1:{server_port}");
+        let proxy_addr = rewrite_join_address(&nf_addr);
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+
+        let mut hello = Writer::new();
+        hello.string("PayloadTester");
+        hello.bytes(&[0x33; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+
+        let (id, _) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x02); // LoginFinished
+
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap(); // LoginAcknowledged
+
+        // Client initiates sunrise:payloads Query ([0x00, 0x01]).
+        let mut query = Writer::new();
+        query.string(SUNRISE_PAYLOADS_CHANNEL);
+        query.bytes(&[0x00, 0x01]);
+        wire::write_frame(&mut client, 0x02, &query.data, None).unwrap();
+
+        // Client receives mirrored Query ([0x00, 0x01]).
+        let (id, q_reply) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x01);
+        let mut qr = Reader::new(&q_reply);
+        assert_eq!(qr.string(256).unwrap(), SUNRISE_PAYLOADS_CHANNEL);
+        assert_eq!(qr.rest(), &[0x00, 0x01]);
+
+        // Sleep briefly so server's FinishConfiguration arrives while Offer is still pending.
+        thread::sleep(Duration::from_millis(100));
+
+        // Client sends Offer with a required Play payload.
+        let mut offer_body = Writer::new();
+        offer_body.u8(1); // Control::Offer
+        offer_body.u8(1); // RAW_PROTOCOL
+        offer_body.varint(1);
+        offer_body.u8(1); // Phase::Play
+        offer_body.string("geckolib:block_entity_anim_trigger");
+        offer_body.u8(0); // Flow::ToClient
+        offer_body.string("1+payload-schema.64ddc052391554bd");
+        offer_body.bool(false);
+        let mut offer_pkt = Writer::new();
+        offer_pkt.string(SUNRISE_PAYLOADS_CHANNEL);
+        offer_pkt.bytes(&offer_body.data);
+        wire::write_frame(&mut client, 0x02, &offer_pkt.data, None).unwrap();
+
+        // Client must receive echoed Offer BEFORE FinishConfiguration.
+        let (id, o_reply) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x01);
+        let mut or = Reader::new(&o_reply);
+        assert_eq!(or.string(256).unwrap(), SUNRISE_PAYLOADS_CHANNEL);
+        assert_eq!(or.rest(), offer_body.data.as_slice());
+
+        let (id, _fin) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x03); // FinishConfiguration
+
+        // Client acknowledges FinishConfiguration.
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+
+        drop(client);
+        server_thread.join().unwrap();
     }
 }

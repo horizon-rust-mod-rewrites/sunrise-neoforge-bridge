@@ -6,7 +6,31 @@ use crate::api::{BridgeRegistry, ChannelProbeContext, SessionInfo};
 use crate::neoforge::{NeoForgeNegotiator, PayloadOutcome};
 use crate::remap::RemapTable;
 use crate::translate::{ProtocolState, TranslationActions};
-use crate::wire::{read_nbt_value, write_nbt_text, write_nbt_value, NbtValue, Reader, WireResult, Writer};
+use crate::wire::{
+    read_nbt_value, write_nbt_text, write_nbt_value, NbtValue, Reader, WireResult, Writer,
+};
+
+/// Channel used by Sunrise 26.3 for configuration-phase payload manifest negotiation.
+pub const SUNRISE_PAYLOADS_CHANNEL: &str = "sunrise:payloads";
+
+/// Global raw transport revision for `sunrise:payloads` (`payload_negotiation::RAW_PROTOCOL`).
+const SUNRISE_RAW_PROTOCOL: u8 = 1;
+const SUNRISE_CONTROL_QUERY: u8 = 0;
+const SUNRISE_CONTROL_OFFER: u8 = 1;
+
+/// Tracks local mirroring of Sunrise's `sunrise:payloads` Configuration negotiation so
+/// upstream `FinishConfiguration` is never delivered before the echoed `Offer`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum SunrisePayloadState {
+    /// Client has not initiated `sunrise:payloads` negotiation (e.g. no declared payloads).
+    #[default]
+    Idle,
+    /// Client sent `Control::Query` and we replied with `Control::Query`; waiting for
+    /// `Control::Offer`. Holds upstream `FinishConfiguration` payload if it arrives early.
+    AwaitingOffer { pending_finish: Option<Vec<u8>> },
+    /// Client's `Control::Offer` has been echoed back.
+    Completed,
+}
 
 /// MC 1.21.1 (767) Clientbound Configuration packet IDs.
 pub mod s2c_767 {
@@ -66,7 +90,11 @@ pub mod c2s {
 }
 
 /// Translate C->S Configuration packets (`777 -> 767`).
-pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationActions> {
+pub fn translate_c2s(
+    packet_id: i32,
+    payload: &[u8],
+    sunrise_payloads: &mut SunrisePayloadState,
+) -> WireResult<TranslationActions> {
     match packet_id {
         c2s::CLIENT_INFORMATION => {
             let translated = translate_client_information_777_to_767(payload)?;
@@ -74,6 +102,14 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
                 c2s::CLIENT_INFORMATION,
                 translated,
             ))
+        }
+        c2s::CUSTOM_PAYLOAD => {
+            let mut r = Reader::new(payload);
+            let channel = r.string(32767)?;
+            if channel == SUNRISE_PAYLOADS_CHANNEL {
+                return Ok(handle_c2s_sunrise_payloads(r.rest(), sunrise_payloads));
+            }
+            Ok(TranslationActions::forward_one(packet_id, payload.to_vec()))
         }
         c2s::FINISH_CONFIGURATION => Ok(TranslationActions {
             forward: vec![(c2s::FINISH_CONFIGURATION, Vec::new())],
@@ -94,6 +130,47 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
         }
         _ => Ok(TranslationActions::forward_one(packet_id, payload.to_vec())),
     }
+}
+
+fn encode_s2c_custom_payload(channel: &str, body: &[u8]) -> (i32, Vec<u8>) {
+    let mut w = Writer::with_capacity(channel.len() + body.len() + 5);
+    w.string(channel);
+    w.bytes(body);
+    (s2c_777::CUSTOM_PAYLOAD, w.data)
+}
+
+fn handle_c2s_sunrise_payloads(
+    data: &[u8],
+    state: &mut SunrisePayloadState,
+) -> TranslationActions {
+    if data == [SUNRISE_CONTROL_QUERY, SUNRISE_RAW_PROTOCOL] {
+        if matches!(state, SunrisePayloadState::Idle) {
+            *state = SunrisePayloadState::AwaitingOffer {
+                pending_finish: None,
+            };
+        }
+        return TranslationActions {
+            reply_to_sender: vec![encode_s2c_custom_payload(SUNRISE_PAYLOADS_CHANNEL, data)],
+            ..TranslationActions::default()
+        };
+    }
+
+    if data.len() >= 2 && data[0] == SUNRISE_CONTROL_OFFER && data[1] == SUNRISE_RAW_PROTOCOL {
+        let pending_finish = match std::mem::replace(state, SunrisePayloadState::Completed) {
+            SunrisePayloadState::AwaitingOffer { pending_finish } => pending_finish,
+            SunrisePayloadState::Idle | SunrisePayloadState::Completed => None,
+        };
+        let mut replies = vec![encode_s2c_custom_payload(SUNRISE_PAYLOADS_CHANNEL, data)];
+        if let Some(fin_payload) = pending_finish {
+            replies.push((s2c_777::FINISH_CONFIGURATION, fin_payload));
+        }
+        return TranslationActions {
+            reply_to_sender: replies,
+            ..TranslationActions::default()
+        };
+    }
+
+    TranslationActions::drop_packet()
 }
 
 /// Strip the trailing `particle_status: VarInt` field present in Sunrise 777 `ClientInformation`
@@ -131,6 +208,7 @@ pub fn translate_s2c(
     registry: &BridgeRegistry,
     negotiator: &mut NeoForgeNegotiator,
     remap: &mut RemapTable,
+    sunrise_payloads: &mut SunrisePayloadState,
 ) -> WireResult<TranslationActions> {
     match packet_id {
         s2c_767::COOKIE_REQUEST => Ok(TranslationActions::forward_one(
@@ -163,6 +241,7 @@ pub fn translate_s2c(
                         registry,
                         negotiator,
                         remap,
+                        sunrise_payloads,
                     )
                 }
                 PayloadOutcome::Disconnect {
@@ -204,10 +283,16 @@ pub fn translate_s2c(
                 ..TranslationActions::default()
             })
         }
-        s2c_767::FINISH_CONFIGURATION => Ok(TranslationActions::forward_one(
-            s2c_777::FINISH_CONFIGURATION,
-            payload.to_vec(),
-        )),
+        s2c_767::FINISH_CONFIGURATION => {
+            if let SunrisePayloadState::AwaitingOffer { pending_finish } = sunrise_payloads {
+                *pending_finish = Some(payload.to_vec());
+                return Ok(TranslationActions::drop_packet());
+            }
+            Ok(TranslationActions::forward_one(
+                s2c_777::FINISH_CONFIGURATION,
+                payload.to_vec(),
+            ))
+        }
         s2c_767::KEEP_ALIVE => Ok(TranslationActions::forward_one(
             s2c_777::KEEP_ALIVE,
             payload.to_vec(),
@@ -401,6 +486,7 @@ mod tests {
         let reg = BridgeRegistry::new();
         let mut neg = NeoForgeNegotiator::new();
         let mut remap = RemapTable::new();
+        let mut sunrise_payloads = SunrisePayloadState::Idle;
 
         let kp = translate_s2c(
             s2c_767::SELECT_KNOWN_PACKS,
@@ -409,6 +495,7 @@ mod tests {
             &reg,
             &mut neg,
             &mut remap,
+            &mut sunrise_payloads,
         )
         .unwrap();
         assert_eq!(kp.forward, vec![(s2c_777::SELECT_KNOWN_PACKS, vec![0])]);
@@ -420,6 +507,7 @@ mod tests {
             &reg,
             &mut neg,
             &mut remap,
+            &mut sunrise_payloads,
         )
         .unwrap();
         assert_eq!(tags.forward, vec![(s2c_777::UPDATE_TAGS, vec![0])]);
@@ -444,6 +532,7 @@ mod tests {
         let session = SessionInfo::new("127.0.0.1:25565", "Capy", [0u8; 16]);
         let mut neg = NeoForgeNegotiator::new();
         let mut remap = RemapTable::new();
+        let mut sunrise_payloads = SunrisePayloadState::Idle;
         let actions = translate_s2c(
             s2c_767::CUSTOM_PAYLOAD,
             &payload.data,
@@ -451,6 +540,7 @@ mod tests {
             &reg,
             &mut neg,
             &mut remap,
+            &mut sunrise_payloads,
         )
         .unwrap();
 
@@ -475,7 +565,8 @@ mod tests {
         w.bool(true);
         w.varint(2); // 777-only particle_status
 
-        let actions = translate_c2s(c2s::CLIENT_INFORMATION, &w.data).unwrap();
+        let mut sunrise_payloads = SunrisePayloadState::Idle;
+        let actions = translate_c2s(c2s::CLIENT_INFORMATION, &w.data, &mut sunrise_payloads).unwrap();
         let mut r = Reader::new(&actions.forward[0].1);
         assert_eq!(r.string(16).unwrap(), "en_us");
         assert_eq!(r.i8().unwrap(), 12);
@@ -486,6 +577,104 @@ mod tests {
         assert!(!r.bool().unwrap());
         assert!(r.bool().unwrap());
         assert_eq!(r.remaining(), 0);
+    }
+
+    fn make_custom_payload(channel: &str, body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.string(channel);
+        w.bytes(body);
+        w.data
+    }
+
+    fn make_sunrise_offer_body() -> Vec<u8> {
+        // Control::Offer (tag=1, RAW_PROTOCOL=1) with 1 required Play ToClient entry.
+        let mut w = Writer::new();
+        w.u8(SUNRISE_CONTROL_OFFER);
+        w.u8(SUNRISE_RAW_PROTOCOL);
+        w.varint(1);
+        w.u8(1); // Phase::Play
+        w.string("geckolib:block_entity_anim_trigger");
+        w.u8(0); // Flow::ToClient
+        w.string("1+payload-schema.64ddc052391554bd");
+        w.bool(false); // optional = false
+        w.data
+    }
+
+    #[test]
+    fn mirrors_sunrise_payloads_query_and_offer_and_holds_finish_configuration() {
+        let session = SessionInfo::new("127.0.0.1:25565", "Capy", [0u8; 16]);
+        let reg = BridgeRegistry::new();
+        let mut neg = NeoForgeNegotiator::new();
+        let mut remap = RemapTable::new();
+        let mut state = SunrisePayloadState::Idle;
+
+        // 1. Client sends Control::Query ([0x00, 0x01]) on sunrise:payloads.
+        let query_pkt = make_custom_payload(SUNRISE_PAYLOADS_CHANNEL, &[0x00, 0x01]);
+        let q_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &query_pkt, &mut state).unwrap();
+        assert!(q_actions.forward.is_empty(), "must not forward sunrise:payloads to NeoForge");
+        assert_eq!(q_actions.reply_to_sender.len(), 1);
+        assert_eq!(q_actions.reply_to_sender[0].0, s2c_777::CUSTOM_PAYLOAD);
+        let mut qr = Reader::new(&q_actions.reply_to_sender[0].1);
+        assert_eq!(qr.string(256).unwrap(), SUNRISE_PAYLOADS_CHANNEL);
+        assert_eq!(qr.rest(), &[0x00, 0x01]);
+        assert!(matches!(state, SunrisePayloadState::AwaitingOffer { pending_finish: None }));
+
+        // 2. Upstream NeoForge server sends FinishConfiguration while client Offer is in flight.
+        let held = translate_s2c(
+            s2c_767::FINISH_CONFIGURATION,
+            &[],
+            &session,
+            &reg,
+            &mut neg,
+            &mut remap,
+            &mut state,
+        )
+        .unwrap();
+        assert!(held.forward.is_empty(), "FinishConfiguration must be held until Offer is echoed");
+        assert_eq!(
+            state,
+            SunrisePayloadState::AwaitingOffer {
+                pending_finish: Some(Vec::new()),
+            }
+        );
+
+        // 3. Client sends Control::Offer(local_manifest); proxy echoes exact bytes then releases FinishConfiguration.
+        let offer_body = make_sunrise_offer_body();
+        let offer_pkt = make_custom_payload(SUNRISE_PAYLOADS_CHANNEL, &offer_body);
+        let o_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &offer_pkt, &mut state).unwrap();
+        assert!(o_actions.forward.is_empty());
+        assert_eq!(state, SunrisePayloadState::Completed);
+        assert_eq!(o_actions.reply_to_sender.len(), 2);
+
+        // First packet to client: echoed Offer on sunrise:payloads.
+        assert_eq!(o_actions.reply_to_sender[0].0, s2c_777::CUSTOM_PAYLOAD);
+        let mut or = Reader::new(&o_actions.reply_to_sender[0].1);
+        assert_eq!(or.string(256).unwrap(), SUNRISE_PAYLOADS_CHANNEL);
+        assert_eq!(or.rest(), offer_body.as_slice());
+
+        // Second packet to client: released FinishConfiguration.
+        assert_eq!(o_actions.reply_to_sender[1], (s2c_777::FINISH_CONFIGURATION, Vec::new()));
+    }
+
+    #[test]
+    fn finish_configuration_forwards_immediately_when_client_never_sent_query() {
+        let session = SessionInfo::new("127.0.0.1:25565", "Capy", [0u8; 16]);
+        let reg = BridgeRegistry::new();
+        let mut neg = NeoForgeNegotiator::new();
+        let mut remap = RemapTable::new();
+        let mut state = SunrisePayloadState::Idle;
+
+        let actions = translate_s2c(
+            s2c_767::FINISH_CONFIGURATION,
+            &[],
+            &session,
+            &reg,
+            &mut neg,
+            &mut remap,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(actions.forward, vec![(s2c_777::FINISH_CONFIGURATION, Vec::new())]);
     }
 
     fn build_trim_material_registry_packet(
@@ -552,6 +741,7 @@ mod tests {
         let reg = BridgeRegistry::new();
         let mut neg = NeoForgeNegotiator::new();
         let mut remap = RemapTable::new();
+        let mut sunrise_payloads = SunrisePayloadState::Idle;
         let actions = translate_s2c(
             s2c_767::REGISTRY_DATA,
             &raw,
@@ -559,6 +749,7 @@ mod tests {
             &reg,
             &mut neg,
             &mut remap,
+            &mut sunrise_payloads,
         )
         .unwrap();
 
