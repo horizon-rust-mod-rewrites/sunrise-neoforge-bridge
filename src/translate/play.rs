@@ -525,10 +525,10 @@ pub fn translate_s2c(
             s2c_777::FORGET_LEVEL_CHUNK,
             payload.to_vec(),
         )),
-        s2c_767::LIGHT_UPDATE => Ok(TranslationActions::forward_one(
-            s2c_777::LIGHT_UPDATE,
-            payload.to_vec(),
-        )),
+        s2c_767::LIGHT_UPDATE => {
+            let out = translate_light_update_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(s2c_777::LIGHT_UPDATE, out))
+        }
         s2c_767::SET_CHUNK_CACHE_CENTER => Ok(TranslationActions::forward_one(
             s2c_777::SET_CHUNK_CACHE_CENTER,
             payload.to_vec(),
@@ -769,8 +769,43 @@ pub fn translate_chunk_with_light_767_to_777(
         w.bytes(nbt);
     }
 
-    // Trailing light data (identical between 767 and 777).
+    // Trailing light data: 767 BitSet (LongArray) -> 777 BitSet (ByteArray).
+    translate_light_data_767_to_777(&mut r, &mut w)?;
+    Ok(w.data)
+}
+
+/// Convert a 767 `BitSet` (`VarInt` count of big-endian `i64` longs, `BitSet.toLongArray()`)
+/// into a 777 `BitSet` (`VarInt` count of little-endian `u8` bytes, `BitSet.toByteArray()`,
+/// with trailing zero bytes trimmed).
+fn translate_bitset_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+    let longs = r.long_array(4096)?;
+    let mut bytes = Vec::with_capacity(longs.len() * 8);
+    for long in longs {
+        bytes.extend_from_slice(&long.to_le_bytes());
+    }
+    let trimmed = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    w.byte_array(&bytes[..trimmed]);
+    Ok(())
+}
+
+/// Translate `ClientboundLightUpdatePacketData` (`767 -> 777`).
+fn translate_light_data_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+    translate_bitset_767_to_777(r, w)?; // sky_mask
+    translate_bitset_767_to_777(r, w)?; // block_mask
+    translate_bitset_767_to_777(r, w)?; // empty_sky_mask
+    translate_bitset_767_to_777(r, w)?; // empty_block_mask
+    // Sky and block 2048-byte light layers are wire-identical between 767 and 777.
     w.bytes(r.rest());
+    Ok(())
+}
+
+/// Translate `LightUpdate` (`767 -> 777`).
+pub fn translate_light_update_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::with_capacity(payload.len());
+    w.varint(r.varint()?); // chunk_x
+    w.varint(r.varint()?); // chunk_z
+    translate_light_data_767_to_777(&mut r, &mut w)?;
     Ok(w.data)
 }
 
@@ -789,6 +824,7 @@ fn translate_chunk_sections(
             break;
         }
         w.i16(r.i16()?); // non-empty block count
+        w.i16(0); // fluids count (added in 777 / 26.3)
         translate_paletted_767_to_777(&mut r, &mut w, 4096, 4, 8, block_global_bits, Some((remap, registry)))?;
         translate_paletted_767_to_777(&mut r, &mut w, 64, 1, 3, biome_global_bits, None)?;
     }
@@ -1066,16 +1102,53 @@ pub fn translate_set_entity_motion_767_to_777(payload: &[u8]) -> WireResult<Vec<
     Ok(w.data)
 }
 
+/// Translate `MoveEntityPos` (`767 -> 777`): packs `on_ground` into leading
+/// `properties: VarInt` (`(steps << 1) | on_ground`, with `steps = 0` for `VecDelta::Linear`).
 fn translate_move_entity_pos_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
-    Ok(payload.to_vec())
+    let mut r = Reader::new(payload);
+    let id = r.varint()?;
+    let (dx, dy, dz) = (r.i16()?, r.i16()?, r.i16()?);
+    let on_ground = r.bool()?;
+    let mut w = Writer::with_capacity(16);
+    w.varint(id);
+    w.varint(i32::from(on_ground));
+    w.i16(dx);
+    w.i16(dy);
+    w.i16(dz);
+    Ok(w.data)
 }
 
+/// Translate `MoveEntityPosRot` (`767 -> 777`): packs `on_ground` into leading
+/// `properties: VarInt` (`(steps << 1) | on_ground`, with `steps = 0` for `VecDelta::Linear`).
 fn translate_move_entity_pos_rot_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
-    Ok(payload.to_vec())
+    let mut r = Reader::new(payload);
+    let id = r.varint()?;
+    let (dx, dy, dz) = (r.i16()?, r.i16()?, r.i16()?);
+    let (yaw, pitch) = (r.i8()?, r.i8()?);
+    let on_ground = r.bool()?;
+    let mut w = Writer::with_capacity(16);
+    w.varint(id);
+    w.varint(i32::from(on_ground));
+    w.i16(dx);
+    w.i16(dy);
+    w.i16(dz);
+    w.i8(yaw);
+    w.i8(pitch);
+    Ok(w.data)
 }
 
+/// Translate `MoveEntityRot` (`767 -> 777`): `on_ground` precedes `(yaw, pitch)` in 777.
 fn translate_move_entity_rot_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
-    Ok(payload.to_vec())
+    let mut r = Reader::new(payload);
+    let id = r.varint()?;
+    let (yaw, pitch) = (r.i8()?, r.i8()?);
+    let on_ground = r.bool()?;
+    let mut w = Writer::with_capacity(12);
+    w.varint(id);
+    w.bool(on_ground);
+    w.i8(yaw);
+    w.i8(pitch);
+    Ok(w.data)
 }
 
 fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
@@ -1500,6 +1573,7 @@ mod tests {
         let out = translate_chunk_sections(&sec.data, 1, 15, 7, &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.i16().unwrap(), 4096);
+        assert_eq!(r.i16().unwrap(), 0); // fluids
 
         // Blocks: repacked to 15 bits (1024 longs, no length prefix in 777)
         assert_eq!(r.u8().unwrap(), 15);
@@ -1517,6 +1591,93 @@ mod tests {
             out_biome_longs.iter().map(|&v| v as u64).collect::<Vec<_>>(),
             biome_longs
         );
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn move_entity_packets_translate_to_777_vecdelta_and_field_order() {
+        // MoveEntityPos: 767 (id, dx, dy, dz, on_ground) -> 777 (id, properties, dx, dy, dz)
+        let mut pos_in = Writer::new();
+        pos_in.varint(42);
+        pos_in.i16(128);
+        pos_in.i16(-64);
+        pos_in.i16(512);
+        pos_in.bool(true);
+        let pos_out = translate_move_entity_pos_767_to_777(&pos_in.data).unwrap();
+        let mut r = Reader::new(&pos_out);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 1); // steps=0, on_ground=true
+        assert_eq!(r.i16().unwrap(), 128);
+        assert_eq!(r.i16().unwrap(), -64);
+        assert_eq!(r.i16().unwrap(), 512);
+        assert_eq!(r.remaining(), 0);
+
+        // MoveEntityPosRot: 767 (id, dx, dy, dz, yaw, pitch, on_ground) -> 777 (id, properties, dx, dy, dz, yaw, pitch)
+        let mut pos_rot_in = Writer::new();
+        pos_rot_in.varint(99);
+        pos_rot_in.i16(10);
+        pos_rot_in.i16(20);
+        pos_rot_in.i16(-30);
+        pos_rot_in.i8(-12);
+        pos_rot_in.i8(34);
+        pos_rot_in.bool(false);
+        let pos_rot_out = translate_move_entity_pos_rot_767_to_777(&pos_rot_in.data).unwrap();
+        let mut r = Reader::new(&pos_rot_out);
+        assert_eq!(r.varint().unwrap(), 99);
+        assert_eq!(r.varint().unwrap(), 0); // steps=0, on_ground=false
+        assert_eq!(r.i16().unwrap(), 10);
+        assert_eq!(r.i16().unwrap(), 20);
+        assert_eq!(r.i16().unwrap(), -30);
+        assert_eq!(r.i8().unwrap(), -12);
+        assert_eq!(r.i8().unwrap(), 34);
+        assert_eq!(r.remaining(), 0);
+
+        // MoveEntityRot: 767 (id, yaw, pitch, on_ground) -> 777 (id, on_ground, yaw, pitch)
+        let mut rot_in = Writer::new();
+        rot_in.varint(7);
+        rot_in.i8(64);
+        rot_in.i8(-8);
+        rot_in.bool(true);
+        let rot_out = translate_move_entity_rot_767_to_777(&rot_in.data).unwrap();
+        let mut r = Reader::new(&rot_out);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.i8().unwrap(), 64);
+        assert_eq!(r.i8().unwrap(), -8);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn light_update_converts_bitset_longs_to_trimmed_le_bytes() {
+        let mut pkt = Writer::new();
+        pkt.varint(-3); // chunk_x
+        pkt.varint(12); // chunk_z
+        // sky_mask: bits 0 and 8 set -> 0x0101u64 -> LE bytes [0x01, 0x01]
+        pkt.long_array(&[0x0101]);
+        // block_mask: empty
+        pkt.long_array(&[]);
+        // empty_sky_mask: bit 3 set -> 0x08 -> LE bytes [0x08]
+        pkt.long_array(&[0x08]);
+        // empty_block_mask: all-zero long -> trims to []
+        pkt.long_array(&[0]);
+        // sky layers (2 x 2048 bytes) + block layers (0)
+        pkt.varint(2);
+        pkt.byte_array(&vec![0xFF; 2048]);
+        pkt.byte_array(&vec![0xAA; 2048]);
+        pkt.varint(0);
+
+        let out = translate_light_update_767_to_777(&pkt.data).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), -3);
+        assert_eq!(r.varint().unwrap(), 12);
+        assert_eq!(r.byte_array(64).unwrap(), vec![0x01, 0x01]);
+        assert_eq!(r.byte_array(64).unwrap(), Vec::<u8>::new());
+        assert_eq!(r.byte_array(64).unwrap(), vec![0x08]);
+        assert_eq!(r.byte_array(64).unwrap(), Vec::<u8>::new());
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.byte_array(2048).unwrap(), vec![0xFF; 2048]);
+        assert_eq!(r.byte_array(2048).unwrap(), vec![0xAA; 2048]);
+        assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.remaining(), 0);
     }
 }
