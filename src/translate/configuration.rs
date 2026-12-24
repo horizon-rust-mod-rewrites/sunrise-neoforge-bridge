@@ -220,11 +220,13 @@ pub fn translate_s2c(
             payload.to_vec(),
         )),
         s2c_767::REGISTRY_DATA => {
+            let biome_global_bits = parse_biome_global_bits(payload);
             let translated = translate_registry_data_767_to_777(payload)?;
-            Ok(TranslationActions::forward_one(
-                s2c_777::REGISTRY_DATA,
-                translated,
-            ))
+            Ok(TranslationActions {
+                forward: vec![(s2c_777::REGISTRY_DATA, translated)],
+                biome_global_bits,
+                ..TranslationActions::default()
+            })
         }
         s2c_767::RESOURCE_PACK_POP => Ok(TranslationActions::forward_one(
             s2c_777::RESOURCE_PACK_POP,
@@ -263,6 +265,27 @@ pub fn translate_s2c(
             payload.to_vec(),
         )),
         _ => Ok(TranslationActions::drop_packet()),
+    }
+}
+
+/// Derive Minecraft's direct biome palette bit width (`ceil(log2(entry_count))`, minimum 1)
+/// from a `minecraft:worldgen/biome` `RegistryData` payload.
+fn parse_biome_global_bits(payload: &[u8]) -> Option<u8> {
+    let mut r = Reader::new(payload);
+    let registry_id = r.string(256).ok()?;
+    let normalized = registry_id.strip_prefix("minecraft:").unwrap_or(&registry_id);
+    if normalized != "worldgen/biome" {
+        return None;
+    }
+    let entry_count = r.count(65536).ok()?;
+    Some(ceil_log2(entry_count))
+}
+
+fn ceil_log2(count: usize) -> u8 {
+    if count <= 1 {
+        1
+    } else {
+        (usize::BITS - (count - 1).leading_zeros()) as u8
     }
 }
 
@@ -521,5 +544,38 @@ mod tests {
 
         let out = translate_registry_data_767_to_777(&w.data).unwrap();
         assert_eq!(out, w.data);
+    }
+
+    #[test]
+    fn derives_biome_global_bits_from_worldgen_biome_registry_data() {
+        use crate::translate::{ConnectionTranslator, UpstreamTarget};
+
+        let mut w = Writer::new();
+        w.string("minecraft:worldgen/biome");
+        w.varint(137); // 67 vanilla + 70 modded -> ceil(log2(137)) = 8
+        for i in 0..137 {
+            w.string(&format!("mod:biome_{i}"));
+            w.bool(false);
+        }
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.state = ProtocolState::Configuration;
+        assert_eq!(ctx.biome_global_bits, 6);
+
+        let actions = ctx
+            .translate_s2c(s2c_767::REGISTRY_DATA, &w.data, &reg)
+            .unwrap();
+        assert_eq!(actions.biome_global_bits, Some(8));
+        assert_eq!(ctx.biome_global_bits, 8);
+
+        assert_eq!(ceil_log2(1), 1);
+        assert_eq!(ceil_log2(64), 6);
+        assert_eq!(ceil_log2(65), 7);
+        assert_eq!(ceil_log2(128), 7);
+        assert_eq!(ceil_log2(129), 8);
     }
 }

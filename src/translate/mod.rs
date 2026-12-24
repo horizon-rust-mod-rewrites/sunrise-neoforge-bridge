@@ -97,6 +97,9 @@ pub struct TranslationActions {
     /// Optional extra channels supplied by a registered [`crate::api::register_channel_probe_provider`]
     /// when a server rejected NeoForge negotiation.
     pub probed_channels: Vec<ChannelSpec>,
+    /// Optional updated biome global palette bit width derived from `minecraft:worldgen/biome`
+    /// `RegistryData` during Configuration.
+    pub biome_global_bits: Option<u8>,
 }
 
 impl TranslationActions {
@@ -196,6 +199,9 @@ impl ConnectionTranslator {
             )?,
             ProtocolState::Play => play::translate_s2c(self, packet_id, payload, registry)?,
         };
+        if let Some(bits) = actions.biome_global_bits {
+            self.biome_global_bits = bits;
+        }
         if let Some(next) = actions.next_state {
             self.state = next;
         }
