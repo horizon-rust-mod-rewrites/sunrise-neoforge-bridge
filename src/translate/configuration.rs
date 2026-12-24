@@ -1,12 +1,11 @@
 //! Configuration state (`767 <-> 777`) packet translation and NeoForge 21.1.248 negotiation.
 
-use std::collections::BTreeMap;
-
 use crate::api::{BridgeRegistry, ChannelProbeContext, SessionInfo};
 use crate::neoforge::{NeoForgeNegotiator, PayloadOutcome};
 use crate::remap::RemapTable;
+pub use crate::translate::registry_data::translate_registry_data_767_to_777;
 use crate::translate::{ProtocolState, TranslationActions};
-use crate::wire::{read_nbt_value, write_nbt_text, write_nbt_value, NbtValue, Reader, WireResult, Writer};
+use crate::wire::{read_nbt_value, write_nbt_text, Reader, WireResult, Writer};
 
 /// MC 1.21.1 (767) Clientbound Configuration packet IDs.
 pub mod s2c_767 {
@@ -267,116 +266,6 @@ pub fn translate_s2c(
     }
 }
 
-/// Translate `s2c_767::REGISTRY_DATA` payloads whose schema changed in Sunrise 26.3 (777).
-///
-/// Specifically rewrites `minecraft:trim_material` entries, which use `asset_name` in 1.21.1
-/// but require a namespaced `palette_id` identifier and `description` text component in 26.3.
-pub fn translate_registry_data_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
-    let mut r = Reader::new(payload);
-    let registry_id = r.string(32767)?;
-    if registry_id != "minecraft:trim_material" {
-        return Ok(payload.to_vec());
-    }
-
-    let count = r.count(65536)?;
-    let mut w = Writer::with_capacity(payload.len() + count * 24);
-    w.string(&registry_id);
-    w.varint(count as i32);
-
-    for _ in 0..count {
-        let entry_id = r.string(32767)?;
-        let has_data = r.bool()?;
-        w.string(&entry_id);
-        if !has_data {
-            w.bool(false);
-            continue;
-        }
-
-        let nbt = read_nbt_value(&mut r)?;
-        let mut map = match nbt {
-            NbtValue::Compound(map) => map,
-            _ => BTreeMap::new(),
-        };
-
-        let has_valid_palette_id = matches!(
-            map.get("palette_id"),
-            Some(NbtValue::String(s)) if is_valid_namespaced_identifier(s)
-        );
-
-        // For vanilla `minecraft:*` entries without an explicit `palette_id`, emit
-        // `has_data = false` so Sunrise resolves them from its built-in trim_material files
-        // (matching the exact 26.3 `minecraft:trim/<material>` palette paths).
-        if !has_valid_palette_id && is_vanilla_identifier(&entry_id) {
-            w.bool(false);
-            continue;
-        }
-
-        if !has_valid_palette_id {
-            let palette_id = map
-                .get("asset_name")
-                .and_then(|v| match v {
-                    NbtValue::String(s) => qualify_identifier(s),
-                    _ => None,
-                })
-                .or_else(|| qualify_identifier(&entry_id))
-                .unwrap_or_else(|| "minecraft:missing".to_owned());
-            map.insert("palette_id".to_owned(), NbtValue::String(palette_id));
-        }
-
-        let has_valid_description = matches!(
-            map.get("description"),
-            Some(NbtValue::String(_) | NbtValue::Compound(_) | NbtValue::List(_))
-        );
-        if !has_valid_description {
-            map.insert("description".to_owned(), NbtValue::String(entry_id));
-        }
-
-        w.bool(true);
-        write_nbt_value(&mut w, &NbtValue::Compound(map));
-    }
-
-    Ok(w.data)
-}
-
-fn is_vanilla_identifier(id: &str) -> bool {
-    id.starts_with("minecraft:") || !id.contains(':')
-}
-
-fn is_valid_namespace(ns: &str) -> bool {
-    !ns.is_empty()
-        && ns
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
-}
-
-fn is_valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'))
-}
-
-fn is_valid_namespaced_identifier(s: &str) -> bool {
-    match s.split_once(':') {
-        Some((ns, path)) => is_valid_namespace(ns) && is_valid_path(path),
-        None => false,
-    }
-}
-
-fn qualify_identifier(raw: &str) -> Option<String> {
-    if let Some((ns, path)) = raw.split_once(':') {
-        if is_valid_namespace(ns) && is_valid_path(path) {
-            Some(format!("{ns}:{path}"))
-        } else {
-            None
-        }
-    } else if is_valid_path(raw) {
-        Some(format!("minecraft:{raw}"))
-    } else {
-        None
-    }
-}
-
 fn encode_c2s_payload_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<u8>)> {
     replies
         .into_iter()
@@ -393,6 +282,8 @@ fn encode_c2s_payload_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<
 mod tests {
     use super::*;
     use crate::api::{ChannelFlow, ChannelSpec, PayloadAction};
+    use crate::wire::{write_nbt_value, NbtValue};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     #[test]

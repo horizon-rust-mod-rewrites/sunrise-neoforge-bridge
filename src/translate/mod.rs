@@ -5,6 +5,7 @@ pub mod configuration;
 pub mod handshake;
 pub mod login;
 pub mod play;
+pub mod registry_data;
 
 use crate::api::{BridgeRegistry, ChannelSpec, SessionInfo};
 use crate::neoforge::NeoForgeNegotiator;
