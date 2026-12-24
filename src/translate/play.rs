@@ -183,10 +183,18 @@ pub mod c2s_767 {
 /// Translate C->S Play packets (`777 -> 767`).
 pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationActions> {
     match packet_id {
-        c2s_777::ACCEPT_TELEPORTATION => Ok(TranslationActions::forward_one(
-            c2s_767::ACCEPT_TELEPORTATION,
-            payload.to_vec(),
-        )),
+        c2s_777::ACCEPT_TELEPORTATION => {
+            // Sunrise 777 carries (id: VarInt, x: f64, y: f64, z: f64, yaw: f32, pitch: f32);
+            // MC 1.21.1 (767) expects only (id: VarInt).
+            let mut r = Reader::new(payload);
+            let id = r.varint()?;
+            let mut w = Writer::with_capacity(5);
+            w.varint(id);
+            Ok(TranslationActions::forward_one(
+                c2s_767::ACCEPT_TELEPORTATION,
+                w.data,
+            ))
+        }
         c2s_777::CHAT_ACK => Ok(TranslationActions::forward_one(
             c2s_767::CHAT_ACK,
             payload.to_vec(),
@@ -195,14 +203,19 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             c2s_767::CHAT_COMMAND,
             payload.to_vec(),
         )),
-        c2s_777::CHAT_COMMAND_SIGNED => Ok(TranslationActions::forward_one(
-            c2s_767::CHAT_COMMAND_SIGNED,
-            payload.to_vec(),
-        )),
-        c2s_777::CHAT => Ok(TranslationActions::forward_one(
-            c2s_767::CHAT,
-            payload.to_vec(),
-        )),
+        c2s_777::CHAT_COMMAND_SIGNED => {
+            // Sunrise 777 LastSeenUpdate appends a 1-byte checksum absent in MC 1.21.1 (767).
+            let stripped = strip_trailing_last_seen_checksum(payload)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::CHAT_COMMAND_SIGNED,
+                stripped,
+            ))
+        }
+        c2s_777::CHAT => {
+            // Sunrise 777 LastSeenUpdate appends a 1-byte checksum absent in MC 1.21.1 (767).
+            let stripped = strip_trailing_last_seen_checksum(payload)?;
+            Ok(TranslationActions::forward_one(c2s_767::CHAT, stripped))
+        }
         c2s_777::CHUNK_BATCH_RECEIVED => Ok(TranslationActions::forward_one(
             c2s_767::CHUNK_BATCH_RECEIVED,
             payload.to_vec(),
@@ -267,14 +280,19 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             c2s_767::PLAYER_ABILITIES,
             payload.to_vec(),
         )),
-        c2s_777::PLAYER_ACTION => Ok(TranslationActions::forward_one(
-            c2s_767::PLAYER_ACTION,
-            payload.to_vec(),
-        )),
-        c2s_777::PLAYER_COMMAND => Ok(TranslationActions::forward_one(
-            c2s_767::PLAYER_COMMAND,
-            payload.to_vec(),
-        )),
+        c2s_777::PLAYER_ACTION => {
+            match translate_player_action_777_to_767(payload)? {
+                Some(out) => Ok(TranslationActions::forward_one(c2s_767::PLAYER_ACTION, out)),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        c2s_777::PLAYER_COMMAND => {
+            let out = translate_player_command_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::PLAYER_COMMAND,
+                out,
+            ))
+        }
         c2s_777::PONG => Ok(TranslationActions::forward_one(
             c2s_767::PONG,
             payload.to_vec(),
@@ -283,10 +301,10 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             c2s_767::SET_CARRIED_ITEM,
             payload.to_vec(),
         )),
-        c2s_777::USE_ITEM_ON => Ok(TranslationActions::forward_one(
-            c2s_767::USE_ITEM_ON,
-            payload.to_vec(),
-        )),
+        c2s_777::USE_ITEM_ON => {
+            let out = translate_use_item_on_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(c2s_767::USE_ITEM_ON, out))
+        }
         c2s_777::USE_ITEM => Ok(TranslationActions::forward_one(
             c2s_767::USE_ITEM,
             payload.to_vec(),
@@ -299,6 +317,66 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
 }
 
 /// Convert 777's trailing `flags: u8` (`bit 0 = on_ground`) to 767's `on_ground: bool`.
+/// Strip the trailing 1-byte `LastSeenMessages.Update` checksum added after MC 1.21.1 (767).
+fn strip_trailing_last_seen_checksum(payload: &[u8]) -> WireResult<Vec<u8>> {
+    if payload.is_empty() {
+        return Err(WireError::UnexpectedEof);
+    }
+    Ok(payload[..payload.len() - 1].to_vec())
+}
+
+/// Remap Sunrise 777 `ServerboundPlayerActionPacket` action ordinals to MC 1.21.1 (767):
+/// 777 inserted `1 = CHANGE_DESTROY_DIRECTION` and appended `8 = STAB`, shifting `2..=7`
+/// (`ABORT`, `STOP`, `DROP_ALL`, `DROP_ITEM`, `RELEASE_USE`, `SWAP_OFFHAND`) by +1.
+fn translate_player_action_777_to_767(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    let action_777 = r.varint()?;
+    let action_767 = match action_777 {
+        0 => 0,
+        2..=7 => action_777 - 1,
+        _ => return Ok(None),
+    };
+    let mut w = Writer::with_capacity(payload.len());
+    w.varint(action_767);
+    w.bytes(r.rest());
+    Ok(Some(w.data))
+}
+
+/// Remap Sunrise 777 `ServerboundPlayerCommandPacket` action ordinals to MC 1.21.1 (767):
+/// 767 had `0 = PRESS_SHIFT_KEY` and `1 = RELEASE_SHIFT_KEY`, shifting 777's `0..=6`
+/// (`STOP_SLEEPING..=START_FALL_FLYING`) up by +2.
+fn translate_player_command_777_to_767(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let action_777 = r.varint()?;
+    let data = r.varint()?;
+    let mut w = Writer::with_capacity(payload.len());
+    w.varint(entity_id);
+    w.varint(action_777 + 2);
+    w.varint(data);
+    Ok(w.data)
+}
+
+/// Strip the `world_border: bool` field added to `ServerboundUseItemOnPacket` after 1.21.1 (767).
+fn translate_use_item_on_777_to_767(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let hand = r.varint()?;
+    let pos = r.bytes(8)?; // packed BlockPos (i64)
+    let face = r.varint()?;
+    let cursor = r.bytes(12)?; // 3 x f32
+    let inside = r.bool()?;
+    let _world_border = r.bool()?;
+    let sequence = r.varint()?;
+    let mut w = Writer::with_capacity(payload.len());
+    w.varint(hand);
+    w.bytes(pos);
+    w.varint(face);
+    w.bytes(cursor);
+    w.bool(inside);
+    w.varint(sequence);
+    Ok(w.data)
+}
+
 fn translate_move_flags_to_bool(payload: &[u8], prefix_bytes: usize) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
     let prefix = r.bytes(prefix_bytes)?;
@@ -1382,7 +1460,7 @@ mod tests {
         assert_eq!(m_act.forward[0].1.len(), 25);
         assert_eq!(m_act.forward[0].1[24], 1);
 
-        let chat = translate_c2s(c2s_777::CHAT, b"hello").unwrap();
+        let chat = translate_c2s(c2s_777::CHAT, b"hello\x00").unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hello".to_vec())]);
     }
 
@@ -1679,5 +1757,95 @@ mod tests {
         assert_eq!(r.byte_array(2048).unwrap(), vec![0xAA; 2048]);
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn strips_position_fields_from_777_accept_teleportation() {
+        let mut w = Writer::new();
+        w.varint(42);
+        w.f64(1.0);
+        w.f64(64.0);
+        w.f64(-2.0);
+        w.f32(90.0);
+        w.f32(0.0);
+        let actions = translate_c2s(c2s_777::ACCEPT_TELEPORTATION, &w.data).unwrap();
+        assert_eq!(actions.forward.len(), 1);
+        assert_eq!(actions.forward[0].0, c2s_767::ACCEPT_TELEPORTATION);
+        let mut r = Reader::new(&actions.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn strips_last_seen_checksum_from_777_chat_and_signed_command() {
+        let sample = vec![0x05, b'h', b'e', b'l', b'l', b'o', 0xAB];
+        let chat = translate_c2s(c2s_777::CHAT, &sample).unwrap();
+        assert_eq!(chat.forward, vec![(c2s_767::CHAT, sample[..6].to_vec())]);
+
+        let cmd = translate_c2s(c2s_777::CHAT_COMMAND_SIGNED, &sample).unwrap();
+        assert_eq!(
+            cmd.forward,
+            vec![(c2s_767::CHAT_COMMAND_SIGNED, sample[..6].to_vec())]
+        );
+    }
+
+    #[test]
+    fn strips_world_border_bool_from_777_use_item_on() {
+        let mut w = Writer::new();
+        w.varint(0); // hand
+        w.i64(0x1122334455667788); // packed pos
+        w.varint(1); // face
+        w.f32(0.5);
+        w.f32(0.5);
+        w.f32(0.5);
+        w.bool(false); // inside
+        w.bool(true); // 777-only world_border
+        w.varint(7); // sequence
+        let actions = translate_c2s(c2s_777::USE_ITEM_ON, &w.data).unwrap();
+        assert_eq!(actions.forward[0].0, c2s_767::USE_ITEM_ON);
+        let mut r = Reader::new(&actions.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.i64().unwrap(), 0x1122334455667788);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.f32().unwrap(), 0.5);
+        assert_eq!(r.f32().unwrap(), 0.5);
+        assert_eq!(r.f32().unwrap(), 0.5);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn remaps_777_player_action_and_player_command_ordinals() {
+        // PlayerAction: 0 -> 0, 1 -> drop, 3 (STOP_DESTROY) -> 2, 8 (STAB) -> drop
+        let mut stop = Writer::new();
+        stop.varint(3);
+        stop.i64(0);
+        stop.u8(1);
+        stop.varint(9);
+        let out = translate_c2s(c2s_777::PLAYER_ACTION, &stop.data).unwrap();
+        let mut r = Reader::new(&out.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 2);
+
+        let mut drop_dir = Writer::new();
+        drop_dir.varint(1);
+        drop_dir.i64(0);
+        drop_dir.u8(1);
+        drop_dir.varint(9);
+        assert!(translate_c2s(c2s_777::PLAYER_ACTION, &drop_dir.data)
+            .unwrap()
+            .forward
+            .is_empty());
+
+        // PlayerCommand: 1 (START_SPRINTING in 777) -> 3 (START_SPRINTING in 767)
+        let mut sprint = Writer::new();
+        sprint.varint(10);
+        sprint.varint(1);
+        sprint.varint(0);
+        let out = translate_c2s(c2s_777::PLAYER_COMMAND, &sprint.data).unwrap();
+        let mut r = Reader::new(&out.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 10);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 0);
     }
 }

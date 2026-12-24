@@ -123,6 +123,8 @@ pub struct ConnectionTranslator {
     pub session: SessionInfo,
     pub negotiator: NeoForgeNegotiator,
     pub remap: RemapTable,
+    /// Local state for mirroring Sunrise's `sunrise:payloads` Configuration negotiation.
+    pub sunrise_payloads: configuration::SunrisePayloadState,
     /// Current dimension identifier (used by 777's `SetDefaultSpawnPosition` GlobalPos).
     pub current_dimension: String,
     /// Number of vertical chunk sections in the current dimension (default 24 for Overworld -64..320).
@@ -150,6 +152,7 @@ impl ConnectionTranslator {
             session: SessionInfo::new(server_addr, String::new(), [0u8; 16]),
             negotiator: NeoForgeNegotiator::with_extra_channels(extra_channels),
             remap: RemapTable::new(),
+            sunrise_payloads: configuration::SunrisePayloadState::Idle,
             current_dimension: "minecraft:overworld".to_owned(),
             section_count: 24,
             block_global_bits: 15,
@@ -163,16 +166,26 @@ impl ConnectionTranslator {
         packet_id: i32,
         payload: &[u8],
     ) -> WireResult<TranslationActions> {
-        let actions = match self.state {
+        let mut actions = match self.state {
             ProtocolState::Handshake => {
                 handshake::translate_c2s(packet_id, payload, &self.upstream)?
             }
             ProtocolState::Status => TranslationActions::forward_one(packet_id, payload.to_vec()),
             ProtocolState::Login => login::translate_c2s(packet_id, payload, &mut self.session)?,
-            ProtocolState::Configuration => configuration::translate_c2s(packet_id, payload)?,
+            ProtocolState::Configuration => {
+                configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
+            }
             ProtocolState::Play => play::translate_c2s(packet_id, payload)?,
         };
         if let Some(next) = actions.next_state {
+            if next == ProtocolState::Configuration {
+                self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
+                    pending_finish: None,
+                };
+                actions
+                    .reply_to_sender
+                    .push(configuration::encode_sunrise_payloads_query());
+            }
             self.state = next;
         }
         Ok(actions)
@@ -196,6 +209,7 @@ impl ConnectionTranslator {
                 registry,
                 &mut self.negotiator,
                 &mut self.remap,
+                &mut self.sunrise_payloads,
             )?,
             ProtocolState::Play => play::translate_s2c(self, packet_id, payload, registry)?,
         };
@@ -203,6 +217,9 @@ impl ConnectionTranslator {
             self.biome_global_bits = bits;
         }
         if let Some(next) = actions.next_state {
+            if next == ProtocolState::Configuration {
+                self.sunrise_payloads = configuration::SunrisePayloadState::Idle;
+            }
             self.state = next;
         }
         Ok(actions)
