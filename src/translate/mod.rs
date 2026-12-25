@@ -217,7 +217,7 @@ impl ConnectionTranslator {
         self.s2c_state = state;
     }
 
-    /// Clear per-dimension entity and riding/shift tracking state (e.g. on `Respawn`).
+    /// Clear per-dimension entity and riding/shift tracking state (e.g. on Login and Respawn).
     pub fn reset_dimension_state(&mut self) {
         self.entities.clear();
         self.containers.clear();

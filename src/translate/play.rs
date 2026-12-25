@@ -649,6 +649,7 @@ pub fn translate_s2c(
         s2c_767::LOGIN => {
             let (out, dim, entity_id, info) =
                 translate_login_767_to_777(payload, &ctx.dimension_types)?;
+            ctx.reset_dimension_state();
             ctx.player_entity_id = entity_id;
             ctx.entities
                 .insert(entity_id, crate::vanilla_registries::ENTITY_767_PLAYER);
@@ -1680,6 +1681,9 @@ pub fn translate_light_update_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> 
     Ok(w.data)
 }
 
+/// Defensive upper bound on vertical chunk sections per chunk packet (`256 * 16 = 4096` blocks tall).
+const MAX_CHUNK_SECTIONS: usize = 256;
+
 fn translate_chunk_sections(
     raw: &[u8],
     section_count: usize,
@@ -1690,10 +1694,15 @@ fn translate_chunk_sections(
 ) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(raw);
     let mut w = Writer::with_capacity(raw.len());
-    for _ in 0..section_count {
-        if r.remaining() == 0 {
-            break;
+    // The buffer holds only the serialized chunk sections, so drain it completely instead of
+    // truncating at `section_count` if a modded dimension fell back to the default height.
+    let max_sections = section_count.max(MAX_CHUNK_SECTIONS);
+    let mut translated = 0usize;
+    while r.remaining() > 0 {
+        if translated >= max_sections {
+            return Err(WireError::LimitExceeded("chunk section count"));
         }
+        translated += 1;
         let non_empty_blocks = r.i16()?;
         let mut block_buf = Writer::new();
         let fluids_count = translate_paletted_767_to_777(
@@ -2996,6 +3005,12 @@ mod tests {
             w.varint(0);
         };
 
+        // Seed stale state (e.g. from before a StartConfiguration reconfiguration).
+        ctx.entities.insert(999, 10);
+        ctx.in_vehicle = true;
+        ctx.vehicle_entity_id = Some(888);
+        ctx.last_shift = true;
+
         // LOGIN into modded 512-tall dimension -> 32 sections, sea_level 100, entity_id 123.
         let mut lw = Writer::new();
         lw.i32(123);
@@ -3013,10 +3028,14 @@ mod tests {
 
         let login_act = translate_s2c(&mut ctx, s2c_767::LOGIN, &lw.data, &reg).unwrap();
         assert_eq!(ctx.player_entity_id, 123);
+        assert_eq!(ctx.entities.len(), 1);
         assert_eq!(
             ctx.entities.get(&123),
             Some(&crate::vanilla_registries::ENTITY_767_PLAYER)
         );
+        assert!(!ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, None);
+        assert!(!ctx.last_shift);
         assert_eq!(ctx.current_dimension, "mod:tall");
         assert_eq!(ctx.section_count, 32);
         let mut r = Reader::new(&login_act.forward[0].1);
@@ -3722,16 +3741,17 @@ mod tests {
         sign_nbt.insert("front_text".to_owned(), NbtValue::Compound(front));
         let sign_nbt = NbtValue::Compound(sign_nbt);
 
-        // LEVEL_CHUNK_WITH_LIGHT with 3 block entities:
+        // LEVEL_CHUNK_WITH_LIGHT with 4 block entities:
         // 1) shulker_box (23 -> 24)
         // 2) bed (24 -> skipped!)
         // 3) sign (7 -> 7, JSON text rewritten)
+        // 4) unmapped modded block entity (44 -> skipped, must not collide with 777 vault=44)
         let mut chunk = Writer::new();
         chunk.i32(0); // x
         chunk.i32(0); // z
         chunk.u8(0); // empty heightmaps NBT (TAG_End)
         chunk.byte_array(&[]); // 0 sections
-        chunk.varint(3); // be_count = 3
+        chunk.varint(4); // be_count = 4
         // shulker_box
         chunk.u8(0x12);
         chunk.i16(64);
@@ -3747,6 +3767,11 @@ mod tests {
         chunk.i16(66);
         chunk.varint(7);
         write_nbt_value(&mut chunk, &sign_nbt);
+        // unmapped modded block entity (44)
+        chunk.u8(0x78);
+        chunk.i16(67);
+        chunk.varint(44);
+        write_nbt_value(&mut chunk, &NbtValue::Compound(BTreeMap::new()));
         // Empty light masks & layers
         chunk.long_array(&[]);
         chunk.long_array(&[]);
@@ -3763,7 +3788,7 @@ mod tests {
         assert_eq!(cr.i32().unwrap(), 0);
         assert_eq!(cr.varint().unwrap(), 0); // 0 heightmaps
         assert_eq!(cr.byte_array(16).unwrap(), Vec::<u8>::new()); // 0 sections
-        assert_eq!(cr.varint().unwrap(), 2); // bed skipped -> count adjusted 3 -> 2
+        assert_eq!(cr.varint().unwrap(), 2); // bed + modded 44 skipped -> count adjusted 4 -> 2
         // Entry 1: shulker_box remapped 23 -> 24
         assert_eq!(cr.u8().unwrap(), 0x12);
         assert_eq!(cr.i16().unwrap(), 64);
@@ -3792,13 +3817,21 @@ mod tests {
         assert!(line0.contains_key("click_event"));
         assert!(!line0.contains_key("clickEvent"));
 
-        // BLOCK_ENTITY_DATA: shulker_box (23 -> 24) forwarded; bed (24) dropped.
+        // BLOCK_ENTITY_DATA: shulker_box (23 -> 24) forwarded; bed (24) and modded (44) dropped.
         let mut bed = Writer::new();
         bed.i64(0x1234);
         bed.varint(24);
         write_nbt_value(&mut bed, &NbtValue::Compound(BTreeMap::new()));
         let bed_act = translate_s2c(&mut ctx, s2c_767::BLOCK_ENTITY_DATA, &bed.data, &reg).unwrap();
         assert!(bed_act.forward.is_empty());
+
+        let mut modded = Writer::new();
+        modded.i64(0x4321);
+        modded.varint(44);
+        write_nbt_value(&mut modded, &NbtValue::Compound(BTreeMap::new()));
+        let mod_act =
+            translate_s2c(&mut ctx, s2c_767::BLOCK_ENTITY_DATA, &modded.data, &reg).unwrap();
+        assert!(mod_act.forward.is_empty());
 
         let mut shulker = Writer::new();
         shulker.i64(0x5678);
@@ -4975,5 +5008,33 @@ mod tests {
         }
         let other = ctx.translate_c2s(c2s_777::KEEP_ALIVE, &[0; 8], &reg).unwrap();
         assert_eq!(other.forward, vec![(c2s_767::KEEP_ALIVE, vec![0; 8])]);
+    }
+
+    #[test]
+    fn chunk_sections_translate_all_sections_even_when_taller_than_section_count() {
+        let (remap, reg) = (RemapTable::new(), BridgeRegistry::new());
+        for height in [16i16, 24, 32] {
+            let mut sections = Writer::new();
+            for index in 0..height {
+                sections.i16(index);
+                for value in [0, 3] {
+                    // Single-valued palette: block (air = 0), then biome (3).
+                    sections.u8(0);
+                    sections.varint(value);
+                    sections.varint(0);
+                }
+            }
+            let out = translate_chunk_sections(&sections.data, 24, 16, 6, &remap, &reg).unwrap();
+            let mut r = Reader::new(&out);
+            for index in 0..height {
+                assert_eq!(r.i16().unwrap(), index);
+                assert_eq!(r.i16().unwrap(), 0); // fluids_count
+                assert_eq!(r.u8().unwrap(), 0);
+                assert_eq!(r.varint().unwrap(), 0); // block palette
+                assert_eq!(r.u8().unwrap(), 0);
+                assert_eq!(r.varint().unwrap(), 3); // biome palette
+            }
+            assert_eq!(r.remaining(), 0);
+        }
     }
 }
