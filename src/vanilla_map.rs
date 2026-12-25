@@ -150,6 +150,19 @@ pub fn map_vanilla_item_767_to_777(item_id: i32) -> Option<i32> {
     lookup_run(ITEM_RUNS_767_TO_777, id).map(|mapped| mapped as i32)
 }
 
+/// Map a vanilla 1.21.1 (`767`) block entity type ID to its Sunrise 26.3 (`777`) ID.
+///
+/// 26.3 has `creaking_heart` before `piston` and `shelf` before `brushable_block`. `None` past the
+/// vanilla IDs (`0..=42`).
+pub fn map_vanilla_block_entity_767_to_777(block_entity_type_id: i32) -> Option<i32> {
+    match block_entity_type_id {
+        0..=9 => Some(block_entity_type_id),
+        10..=37 => Some(block_entity_type_id + 1),
+        38..=42 => Some(block_entity_type_id + 2),
+        _ => None,
+    }
+}
+
 /// Translate a vanilla 1.21.1 (`767`) entity type ID to its Sunrise 26.3 (`777`) entity type ID.
 /// Returns `None` for negative or modded entity type IDs (`> VANILLA_1_21_1_MAX_ENTITY_ID`).
 #[inline]

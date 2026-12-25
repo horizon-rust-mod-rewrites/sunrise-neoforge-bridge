@@ -6,7 +6,9 @@ use crate::api::{BridgeRegistry, PayloadAction, PayloadReply};
 use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
+use crate::translate::sign::translate_block_entity_nbt;
 use crate::translate::{ConnectionTranslator, ProtocolState, TranslationActions};
+use crate::vanilla_map::map_vanilla_block_entity_767_to_777;
 use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireError, WireResult, Writer};
 
 /// MC 1.21.1 (protocol 767) Clientbound Play packet IDs.
@@ -16,6 +18,7 @@ pub mod s2c_767 {
     pub const ANIMATE: i32 = 0x03;
     pub const BLOCK_CHANGED_ACK: i32 = 0x05;
     pub const BLOCK_DESTRUCTION: i32 = 0x06;
+    pub const BLOCK_ENTITY_DATA: i32 = 0x07;
     pub const BLOCK_EVENT: i32 = 0x08;
     pub const BLOCK_UPDATE: i32 = 0x09;
     pub const CHANGE_DIFFICULTY: i32 = 0x0B;
@@ -73,6 +76,7 @@ pub mod s2c_777 {
     pub const ANIMATE: i32 = 2;
     pub const BLOCK_CHANGED_ACK: i32 = 4;
     pub const BLOCK_DESTRUCTION: i32 = 5;
+    pub const BLOCK_ENTITY_DATA: i32 = 6;
     pub const BLOCK_EVENT: i32 = 7;
     pub const BLOCK_UPDATE: i32 = 8;
     pub const CHANGE_DIFFICULTY: i32 = 10;
@@ -659,6 +663,10 @@ pub fn translate_s2c(
             s2c_777::BLOCK_DESTRUCTION,
             payload.to_vec(),
         )),
+        s2c_767::BLOCK_ENTITY_DATA => Ok(match translate_block_entity_data_767_to_777(payload)? {
+            Some(out) => TranslationActions::forward_one(s2c_777::BLOCK_ENTITY_DATA, out),
+            None => TranslationActions::drop_packet(),
+        }),
         s2c_767::BLOCK_EVENT => Ok(TranslationActions::forward_one(
             s2c_777::BLOCK_EVENT,
             payload.to_vec(),
@@ -836,20 +844,44 @@ pub fn translate_chunk_with_light_767_to_777(
     )?;
     w.byte_array(&translated_sections);
 
-    // Block entities (pass through).
+    // Block entities. A type of another mod has no counterpart, so those are left out.
     let be_count = r.count(65536)?;
-    w.varint(be_count as i32);
+    let mut kept = 0;
+    let mut block_entities = Writer::new();
     for _ in 0..be_count {
-        w.u8(r.u8()?); // packed xz
-        w.i16(r.i16()?); // y
-        w.varint(r.varint()?); // type
+        let packed_xz = r.u8()?;
+        let y = r.i16()?;
+        let kind = map_vanilla_block_entity_767_to_777(r.varint()?);
         let nbt = read_nbt_raw(&mut r)?;
-        w.bytes(nbt);
+        if let Some(kind) = kind {
+            block_entities.u8(packed_xz);
+            block_entities.i16(y);
+            block_entities.varint(kind);
+            block_entities.bytes(&translate_block_entity_nbt(nbt)?);
+            kept += 1;
+        }
     }
+    w.varint(kept);
+    w.bytes(&block_entities.data);
 
     // Trailing light data: 767 BitSet (LongArray) -> 777 BitSet (ByteArray).
     translate_light_data_767_to_777(&mut r, &mut w)?;
     Ok(w.data)
+}
+
+/// Translate `ClientboundBlockEntityDataPacket` (`767 -> 777`). `None` for a type of another mod.
+fn translate_block_entity_data_767_to_777(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let Some(kind) = map_vanilla_block_entity_767_to_777(r.varint()?) else {
+        return Ok(None);
+    };
+    let nbt = read_nbt_raw(&mut r)?;
+    let mut w = Writer::with_capacity(payload.len());
+    w.i64(pos);
+    w.varint(kind);
+    w.bytes(&translate_block_entity_nbt(nbt)?);
+    Ok(Some(w.data))
 }
 
 /// Convert a 767 `BitSet` (`VarInt` count of big-endian `i64` longs, `BitSet.toLongArray()`)
@@ -1856,5 +1888,38 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn block_entity_types_are_renumbered_and_modded_ones_left_out() {
+        for (old, new) in [
+            (0, Some(0)),
+            (9, Some(9)),
+            (10, Some(11)),  // piston
+            (37, Some(38)),  // chiseled_bookshelf
+            (38, Some(40)),  // brushable_block
+            (42, Some(44)),  // vault
+            (43, None),
+            (-1, None),
+        ] {
+            assert_eq!(map_vanilla_block_entity_767_to_777(old), new);
+        }
+
+        let registry = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".to_string(),
+            port: 25565,
+        });
+        let body = |kind| {
+            let mut w = Writer::new();
+            w.i64(-5);
+            w.varint(kind);
+            w.bytes(&[10, 0]); // an empty compound
+            w.data
+        };
+        let actions = translate_s2c(&mut ctx, 0x07, &body(39), &registry).unwrap();
+        assert_eq!(actions.forward, vec![(6, body(41))]);
+        let actions = translate_s2c(&mut ctx, 0x07, &body(50), &registry).unwrap();
+        assert!(actions.forward.is_empty());
     }
 }

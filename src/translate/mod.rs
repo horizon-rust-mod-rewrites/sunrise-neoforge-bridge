@@ -6,6 +6,7 @@ pub mod handshake;
 pub mod login;
 pub mod play;
 pub mod registry_data;
+pub mod sign;
 
 use crate::api::{BridgeRegistry, ChannelSpec, SessionInfo};
 use crate::neoforge::NeoForgeNegotiator;
