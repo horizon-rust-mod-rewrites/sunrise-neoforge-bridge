@@ -6,8 +6,14 @@ use crate::api::{BridgeRegistry, PayloadAction, PayloadReply};
 use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
-use crate::translate::{containers, ConnectionTranslator, DimensionInfo, ProtocolState, TranslationActions};
-use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireError, WireResult, Writer};
+use crate::translate::{
+    block_entities, containers, entity_data, players, ConnectionTranslator, DimensionInfo,
+    ProtocolState, TranslationActions,
+};
+use crate::wire::{
+    read_nbt_heightmaps, read_nbt_value, write_nbt_text, write_nbt_value, Reader, WireError,
+    WireResult, Writer,
+};
 
 /// MC 1.21.1 (protocol 767) Clientbound Play packet IDs.
 pub mod s2c_767 {
@@ -16,6 +22,7 @@ pub mod s2c_767 {
     pub const ANIMATE: i32 = 0x03;
     pub const BLOCK_CHANGED_ACK: i32 = 0x05;
     pub const BLOCK_DESTRUCTION: i32 = 0x06;
+    pub const BLOCK_ENTITY_DATA: i32 = 0x07;
     pub const BLOCK_EVENT: i32 = 0x08;
     pub const BLOCK_UPDATE: i32 = 0x09;
     pub const CHANGE_DIFFICULTY: i32 = 0x0B;
@@ -27,6 +34,7 @@ pub mod s2c_767 {
     pub const CONTAINER_SET_SLOT: i32 = 0x15;
     pub const CUSTOM_PAYLOAD: i32 = 0x19;
     pub const DISCONNECT: i32 = 0x1D;
+    pub const DISGUISED_CHAT: i32 = 0x1E;
     pub const ENTITY_EVENT: i32 = 0x1F;
     pub const FORGET_LEVEL_CHUNK: i32 = 0x21;
     pub const GAME_EVENT: i32 = 0x22;
@@ -44,6 +52,9 @@ pub mod s2c_767 {
     pub const PING: i32 = 0x35;
     pub const PONG_RESPONSE: i32 = 0x36;
     pub const PLAYER_ABILITIES: i32 = 0x38;
+    pub const PLAYER_CHAT: i32 = 0x39;
+    pub const PLAYER_INFO_REMOVE: i32 = 0x3D;
+    pub const PLAYER_INFO_UPDATE: i32 = 0x3E;
     pub const PLAYER_POSITION: i32 = 0x40;
     pub const REMOVE_ENTITIES: i32 = 0x42;
     pub const RESPAWN: i32 = 0x47;
@@ -55,7 +66,9 @@ pub mod s2c_767 {
     pub const SET_CHUNK_CACHE_CENTER: i32 = 0x54;
     pub const SET_CHUNK_CACHE_RADIUS: i32 = 0x55;
     pub const SET_DEFAULT_SPAWN_POSITION: i32 = 0x56;
+    pub const SET_ENTITY_DATA: i32 = 0x58;
     pub const SET_ENTITY_MOTION: i32 = 0x5A;
+    pub const SET_EQUIPMENT: i32 = 0x5B;
     pub const SET_EXPERIENCE: i32 = 0x5C;
     pub const SET_HEALTH: i32 = 0x5D;
     pub const SET_SIMULATION_DISTANCE: i32 = 0x62;
@@ -75,6 +88,7 @@ pub mod s2c_777 {
     pub const ANIMATE: i32 = 2;
     pub const BLOCK_CHANGED_ACK: i32 = 4;
     pub const BLOCK_DESTRUCTION: i32 = 5;
+    pub const BLOCK_ENTITY_DATA: i32 = 6;
     pub const BLOCK_EVENT: i32 = 7;
     pub const BLOCK_UPDATE: i32 = 8;
     pub const CHANGE_DIFFICULTY: i32 = 10;
@@ -86,6 +100,7 @@ pub mod s2c_777 {
     pub const CONTAINER_SET_SLOT: i32 = 20;
     pub const CUSTOM_PAYLOAD: i32 = 24;
     pub const DISCONNECT: i32 = 32;
+    pub const DISGUISED_CHAT: i32 = 33;
     pub const ENTITY_EVENT: i32 = 34;
     pub const FORGET_LEVEL_CHUNK: i32 = 38;
     pub const GAME_EVENT: i32 = 39;
@@ -103,6 +118,9 @@ pub mod s2c_777 {
     pub const PING: i32 = 62;
     pub const PONG_RESPONSE: i32 = 63;
     pub const PLAYER_ABILITIES: i32 = 65;
+    pub const PLAYER_CHAT: i32 = 66;
+    pub const PLAYER_INFO_REMOVE: i32 = 70;
+    pub const PLAYER_INFO_UPDATE: i32 = 71;
     pub const PLAYER_POSITION: i32 = 73;
     pub const REMOVE_ENTITIES: i32 = 78;
     pub const RESPAWN: i32 = 84;
@@ -113,7 +131,9 @@ pub mod s2c_777 {
     pub const SET_CHUNK_CACHE_CENTER: i32 = 96;
     pub const SET_CHUNK_CACHE_RADIUS: i32 = 97;
     pub const SET_DEFAULT_SPAWN_POSITION: i32 = 99;
+    pub const SET_ENTITY_DATA: i32 = 101;
     pub const SET_ENTITY_MOTION: i32 = 103;
+    pub const SET_EQUIPMENT: i32 = 104;
     pub const SET_EXPERIENCE: i32 = 105;
     pub const SET_HEALTH: i32 = 106;
     pub const SET_HELD_SLOT: i32 = 107;
@@ -540,6 +560,8 @@ pub fn translate_s2c(
             let (out, dim, entity_id, info) =
                 translate_login_767_to_777(payload, &ctx.dimension_types)?;
             ctx.player_entity_id = entity_id;
+            ctx.entities
+                .insert(entity_id, crate::vanilla_registries::ENTITY_767_PLAYER);
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
@@ -549,6 +571,10 @@ pub fn translate_s2c(
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             ctx.reset_dimension_state();
+            ctx.entities.insert(
+                ctx.player_entity_id,
+                crate::vanilla_registries::ENTITY_767_PLAYER,
+            );
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -577,7 +603,9 @@ pub fn translate_s2c(
             ))
         }
         s2c_767::ADD_ENTITY => {
-            let out = translate_add_entity_767_to_777(payload, &ctx.remap, registry)?;
+            let (out, entity_id, entity_type) =
+                translate_add_entity_with_info(payload, &ctx.remap, registry)?;
+            ctx.entities.insert(entity_id, entity_type);
             Ok(TranslationActions::forward_one(s2c_777::ADD_ENTITY, out))
         }
         s2c_767::CONTAINER_SET_CONTENT => {
@@ -851,18 +879,82 @@ pub fn translate_s2c(
             s2c_777::BLOCK_DESTRUCTION,
             payload.to_vec(),
         )),
-        s2c_767::BLOCK_EVENT => Ok(TranslationActions::forward_one(
-            s2c_777::BLOCK_EVENT,
-            payload.to_vec(),
-        )),
-        s2c_767::LEVEL_EVENT => Ok(TranslationActions::forward_one(
-            s2c_777::LEVEL_EVENT,
-            payload.to_vec(),
-        )),
-        s2c_767::REMOVE_ENTITIES => Ok(TranslationActions::forward_one(
-            s2c_777::REMOVE_ENTITIES,
-            payload.to_vec(),
-        )),
+        s2c_767::BLOCK_ENTITY_DATA => {
+            match block_entities::translate_block_entity_data_767_to_777(payload)? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    s2c_777::BLOCK_ENTITY_DATA,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        s2c_767::BLOCK_EVENT => {
+            let out = translate_block_event_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(s2c_777::BLOCK_EVENT, out))
+        }
+        s2c_767::LEVEL_EVENT => {
+            let out = translate_level_event_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(s2c_777::LEVEL_EVENT, out))
+        }
+        s2c_767::PLAYER_INFO_REMOVE => {
+            let out = players::translate_player_info_remove_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::PLAYER_INFO_REMOVE,
+                out,
+            ))
+        }
+        s2c_767::PLAYER_INFO_UPDATE => {
+            let out = players::translate_player_info_update_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::PLAYER_INFO_UPDATE,
+                out,
+            ))
+        }
+        s2c_767::PLAYER_CHAT => {
+            let idx = ctx.chat_global_index;
+            ctx.chat_global_index = ctx.chat_global_index.wrapping_add(1);
+            let out = players::translate_player_chat_767_to_777(payload, idx)?;
+            Ok(TranslationActions::forward_one(s2c_777::PLAYER_CHAT, out))
+        }
+        s2c_767::DISGUISED_CHAT => {
+            let out = players::translate_disguised_chat_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::DISGUISED_CHAT,
+                out,
+            ))
+        }
+        s2c_767::SET_ENTITY_DATA => {
+            let mut peek = Reader::new(payload);
+            let entity_id = peek.varint()?;
+            let entity_type = ctx.entities.get(&entity_id).copied();
+            let out = entity_data::translate_set_entity_data_767_to_777(
+                payload,
+                entity_type,
+                &ctx.remap,
+                registry,
+            )?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::SET_ENTITY_DATA,
+                out,
+            ))
+        }
+        s2c_767::SET_EQUIPMENT => {
+            let out =
+                entity_data::translate_set_equipment_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(s2c_777::SET_EQUIPMENT, out))
+        }
+        s2c_767::REMOVE_ENTITIES => {
+            let mut r = Reader::new(payload);
+            let count = r.count(r.remaining())?;
+            for _ in 0..count {
+                let entity_id = r.varint()?;
+                ctx.entities.remove(&entity_id);
+            }
+            Ok(TranslationActions::forward_one(
+                s2c_777::REMOVE_ENTITIES,
+                payload.to_vec(),
+            ))
+        }
         s2c_767::ROTATE_HEAD => Ok(TranslationActions::forward_one(
             s2c_777::ROTATE_HEAD,
             payload.to_vec(),
@@ -1082,15 +1174,30 @@ pub fn translate_chunk_with_light_767_to_777(
     )?;
     w.byte_array(&translated_sections);
 
-    // Block entities (pass through).
+    // Block entities: remap type IDs, drop removed types (e.g. minecraft:bed), and translate NBT.
     let be_count = r.count(65536)?;
-    w.varint(be_count as i32);
+    let mut block_entities_out = Vec::with_capacity(be_count.min(256));
     for _ in 0..be_count {
-        w.u8(r.u8()?); // packed xz
-        w.i16(r.i16()?); // y
-        w.varint(r.varint()?); // type
-        let nbt = read_nbt_raw(&mut r)?;
-        w.bytes(nbt);
+        let packed_xz = r.u8()?; // packed xz
+        let y = r.i16()?; // y
+        let be_type_767 = r.varint()?; // type
+        let nbt = read_nbt_value(&mut r)?;
+        let Some(be_type_777) =
+            block_entities::translate_block_entity_type_767_to_777(be_type_767)
+        else {
+            continue;
+        };
+        let translated_nbt = block_entities::translate_block_entity_nbt(be_type_767, nbt);
+        let mut nw = Writer::new();
+        write_nbt_value(&mut nw, &translated_nbt);
+        block_entities_out.push((packed_xz, y, be_type_777, nw.data));
+    }
+    w.varint(block_entities_out.len() as i32);
+    for (packed_xz, y, be_type_777, nbt_bytes) in block_entities_out {
+        w.u8(packed_xz);
+        w.i16(y);
+        w.varint(be_type_777);
+        w.bytes(&nbt_bytes);
     }
 
     // Trailing light data: 767 BitSet (LongArray) -> 777 BitSet (ByteArray).
@@ -1317,13 +1424,68 @@ pub fn translate_section_blocks_update_767_to_777(
     Ok(w.data)
 }
 
-/// Translate `AddEntity` (`767 -> 777`), remapping modded entity type IDs and converting
-/// velocity to `LpVec3`.
+/// Translate `BlockEvent` (`767` `0x08` -> `777` `7`), remapping `block_id`.
+fn translate_block_event_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let action_id = r.u8()?;
+    let action_param = r.u8()?;
+    let block_id = r.varint()?;
+    let mapped_block = if block_id >= 0 {
+        crate::vanilla_registries::map_vanilla_block_767_to_777(block_id as u32)
+            .unwrap_or(block_id as u32) as i32
+    } else {
+        block_id
+    };
+    let mut w = Writer::with_capacity(payload.len() + 4);
+    w.i64(pos);
+    w.u8(action_id);
+    w.u8(action_param);
+    w.varint(mapped_block);
+    Ok(w.data)
+}
+
+/// Translate `LevelEvent` (`767` `0x28` -> `777` `47`), remapping `data` as a block state
+/// when `event == 2001` (block break particles).
+fn translate_level_event_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let event = r.i32()?;
+    let pos = r.i64()?;
+    let data = r.i32()?;
+    let global = r.bool()?;
+    let mapped_data = if event == 2001 && data >= 0 {
+        remap.remap_block_state(data as u32, registry) as i32
+    } else {
+        data
+    };
+    let mut w = Writer::with_capacity(17);
+    w.i32(event);
+    w.i64(pos);
+    w.i32(mapped_data);
+    w.bool(global);
+    Ok(w.data)
+}
+
+/// Translate `AddEntity` (`767 -> 777`), remapping modded entity type IDs, remapping
+/// `falling_block` block state data, and converting velocity to `LpVec3`.
+#[cfg(test)]
 pub fn translate_add_entity_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
+    translate_add_entity_with_info(payload, remap, registry).map(|(out, _, _)| out)
+}
+
+fn translate_add_entity_with_info(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<(Vec<u8>, i32, i32)> {
     let mut r = Reader::new(payload);
     let entity_id = r.varint()?;
     let uuid = r.uuid()?;
@@ -1336,6 +1498,13 @@ pub fn translate_add_entity_767_to_777(
     let yaw = r.u8()?;
     let head_yaw = r.u8()?;
     let data = r.varint()?;
+    let mapped_data = if entity_type == crate::vanilla_registries::ENTITY_767_FALLING_BLOCK
+        && data >= 0
+    {
+        remap.remap_block_state(data as u32, registry) as i32
+    } else {
+        data
+    };
     let vx = f64::from(r.i16()?) / 8000.0;
     let vy = f64::from(r.i16()?) / 8000.0;
     let vz = f64::from(r.i16()?) / 8000.0;
@@ -1351,8 +1520,8 @@ pub fn translate_add_entity_767_to_777(
     w.u8(pitch);
     w.u8(yaw);
     w.u8(head_yaw);
-    w.varint(data);
-    Ok(w.data)
+    w.varint(mapped_data);
+    Ok((w.data, entity_id, entity_type))
 }
 
 /// Translate `PlayerPosition` (`767 -> 777`: adds explicit delta velocity and puts teleport_id first).
@@ -1506,6 +1675,7 @@ fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
 /// If an unknown/modded component forces draining the remaining buffer, trailing slots
 /// (plus the carried slot) are padded with empty `0` slots so multi-slot packets never
 /// trigger a fatal `UnexpectedEof`.
+#[cfg(test)]
 pub fn translate_container_set_content_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
@@ -1516,6 +1686,7 @@ pub fn translate_container_set_content_767_to_777(
 }
 
 /// Translate `ContainerSetSlot` (`767 -> 777`), remapping modded item IDs and components.
+#[cfg(test)]
 pub fn translate_container_set_slot_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
@@ -2339,6 +2510,10 @@ mod tests {
 
         let login_act = translate_s2c(&mut ctx, s2c_767::LOGIN, &lw.data, &reg).unwrap();
         assert_eq!(ctx.player_entity_id, 123);
+        assert_eq!(
+            ctx.entities.get(&123),
+            Some(&crate::vanilla_registries::ENTITY_767_PLAYER)
+        );
         assert_eq!(ctx.current_dimension, "mod:tall");
         assert_eq!(ctx.section_count, 32);
         let mut r = Reader::new(&login_act.forward[0].1);
@@ -2368,14 +2543,19 @@ mod tests {
         ctx.in_vehicle = true;
         ctx.last_shift = true;
 
-        // RESPAWN into Nether -> 16 sections, sea_level 32, dimension state cleared.
+        // RESPAWN into Nether -> 16 sections, sea_level 32, non-player dimension state cleared.
         let mut rw = Writer::new();
         write_spawn(&mut rw, 1, "minecraft:the_nether");
         rw.u8(0);
         let resp_act = translate_s2c(&mut ctx, s2c_767::RESPAWN, &rw.data, &reg).unwrap();
         assert_eq!(ctx.current_dimension, "minecraft:the_nether");
         assert_eq!(ctx.section_count, 16);
-        assert!(ctx.entities.is_empty());
+        assert!(!ctx.entities.contains_key(&55));
+        assert_eq!(
+            ctx.entities.get(&123),
+            Some(&crate::vanilla_registries::ENTITY_767_PLAYER)
+        );
+        assert_eq!(ctx.entities.len(), 1);
         assert!(!ctx.in_vehicle);
         assert!(!ctx.last_shift);
         let mut r = Reader::new(&resp_act.forward[0].1);
@@ -2717,5 +2897,421 @@ mod tests {
         assert_eq!(acr.varint().unwrap(), 0);
         assert_eq!(acr.varint().unwrap(), 0);
         assert_eq!(acr.remaining(), 0);
+    }
+
+    #[test]
+    fn phase3_entity_lifecycle_falling_block_metadata_and_respawn() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        let write_spawn = |w: &mut Writer| {
+            w.varint(0);
+            w.string("minecraft:overworld");
+            w.i64(1);
+            w.u8(0);
+            w.i8(-1);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+            w.varint(0);
+        };
+
+        // 1. LOGIN registers player entity ID as ENTITY_767_PLAYER.
+        let mut lw = Writer::new();
+        lw.i32(7);
+        lw.bool(false);
+        lw.varint(1);
+        lw.string("minecraft:overworld");
+        lw.varint(20);
+        lw.varint(10);
+        lw.varint(10);
+        lw.bool(false);
+        lw.bool(true);
+        lw.bool(false);
+        write_spawn(&mut lw);
+        lw.bool(false);
+        let _ = translate_s2c(&mut ctx, s2c_767::LOGIN, &lw.data, &reg).unwrap();
+        assert_eq!(
+            ctx.entities.get(&7),
+            Some(&crate::vanilla_registries::ENTITY_767_PLAYER)
+        );
+
+        // 2. ADD_ENTITY for falling_block remaps block state data (dandelion 2075 -> 3813) and tracks type.
+        let mut fb = Writer::new();
+        fb.varint(50);
+        fb.uuid(0xAABB);
+        fb.varint(crate::vanilla_registries::ENTITY_767_FALLING_BLOCK);
+        fb.f64(0.0);
+        fb.f64(64.0);
+        fb.f64(0.0);
+        fb.u8(0);
+        fb.u8(0);
+        fb.u8(0);
+        fb.varint(2_075); // dandelion state in 767
+        fb.i16(0);
+        fb.i16(0);
+        fb.i16(0);
+        let fb_act = translate_s2c(&mut ctx, s2c_767::ADD_ENTITY, &fb.data, &reg).unwrap();
+        assert_eq!(fb_act.forward[0].0, s2c_777::ADD_ENTITY);
+        assert_eq!(
+            ctx.entities.get(&50),
+            Some(&crate::vanilla_registries::ENTITY_767_FALLING_BLOCK)
+        );
+        let mut fbr = Reader::new(&fb_act.forward[0].1);
+        assert_eq!(fbr.varint().unwrap(), 50);
+        assert_eq!(fbr.uuid().unwrap(), 0xAABB);
+        let _ = fbr.varint().unwrap(); // mapped entity type
+        let _ = (fbr.f64().unwrap(), fbr.f64().unwrap(), fbr.f64().unwrap());
+        assert_eq!(fbr.u8().unwrap(), 0); // zero LpVec3
+        let _ = (fbr.u8().unwrap(), fbr.u8().unwrap(), fbr.u8().unwrap());
+        assert_eq!(fbr.varint().unwrap(), 3_813); // dandelion state in 777
+        assert_eq!(fbr.remaining(), 0);
+
+        // 3. ADD_ENTITY for AgeableMob (22 = cow) -> SET_ENTITY_DATA index 17 shifts to 18.
+        let mut cow = Writer::new();
+        cow.varint(60);
+        cow.uuid(0xCCDD);
+        cow.varint(22);
+        cow.f64(1.0);
+        cow.f64(64.0);
+        cow.f64(1.0);
+        cow.u8(0);
+        cow.u8(0);
+        cow.u8(0);
+        cow.varint(0);
+        cow.i16(0);
+        cow.i16(0);
+        cow.i16(0);
+        let _ = translate_s2c(&mut ctx, s2c_767::ADD_ENTITY, &cow.data, &reg).unwrap();
+
+        let mut cow_meta = Writer::new();
+        cow_meta.varint(60);
+        cow_meta.u8(17); // AgeableMob index >= 17 shifts +1
+        cow_meta.varint(0); // Byte serializer
+        cow_meta.i8(1);
+        cow_meta.u8(0xFF);
+        let meta_act =
+            translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &cow_meta.data, &reg).unwrap();
+        assert_eq!(meta_act.forward[0].0, s2c_777::SET_ENTITY_DATA);
+        let mut mr = Reader::new(&meta_act.forward[0].1);
+        assert_eq!(mr.varint().unwrap(), 60);
+        assert_eq!(mr.u8().unwrap(), 18); // shifted +1
+        assert_eq!(mr.varint().unwrap(), 0);
+        assert_eq!(mr.i8().unwrap(), 1);
+        assert_eq!(mr.u8().unwrap(), 0xFF);
+        assert_eq!(mr.remaining(), 0);
+
+        // 4. REMOVE_ENTITIES evicts 60; subsequent SET_ENTITY_DATA leaves index 17 unshifted.
+        let mut rem = Writer::new();
+        rem.varint(1);
+        rem.varint(60);
+        let rem_act = translate_s2c(&mut ctx, s2c_767::REMOVE_ENTITIES, &rem.data, &reg).unwrap();
+        assert_eq!(rem_act.forward, vec![(s2c_777::REMOVE_ENTITIES, rem.data)]);
+        assert!(!ctx.entities.contains_key(&60));
+        assert!(ctx.entities.contains_key(&50));
+
+        let unshifted =
+            translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &cow_meta.data, &reg).unwrap();
+        let mut ur = Reader::new(&unshifted.forward[0].1);
+        assert_eq!(ur.varint().unwrap(), 60);
+        assert_eq!(ur.u8().unwrap(), 17);
+        assert_eq!(ur.varint().unwrap(), 0);
+        assert_eq!(ur.i8().unwrap(), 1);
+        assert_eq!(ur.u8().unwrap(), 0xFF);
+        assert_eq!(ur.remaining(), 0);
+
+        // 5. RESPAWN clears non-player entities (50) and keeps player entity (7).
+        let mut rw = Writer::new();
+        write_spawn(&mut rw);
+        rw.u8(0);
+        let _ = translate_s2c(&mut ctx, s2c_767::RESPAWN, &rw.data, &reg).unwrap();
+        assert!(!ctx.entities.contains_key(&50));
+        assert_eq!(
+            ctx.entities.get(&7),
+            Some(&crate::vanilla_registries::ENTITY_767_PLAYER)
+        );
+
+        let mut player_meta = Writer::new();
+        player_meta.varint(7);
+        player_meta.u8(18); // main_hand (Byte) -> 15 (HUMANOID_ARM = 42)
+        player_meta.varint(0);
+        player_meta.i8(1);
+        player_meta.u8(0xFF);
+        let p_act =
+            translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &player_meta.data, &reg).unwrap();
+        assert_eq!(p_act.forward[0].0, s2c_777::SET_ENTITY_DATA);
+        let mut pr = Reader::new(&p_act.forward[0].1);
+        assert_eq!(pr.varint().unwrap(), 7);
+        assert_eq!(pr.u8().unwrap(), 15);
+        assert_eq!(pr.varint().unwrap(), 42);
+        assert_eq!(pr.varint().unwrap(), 1);
+        assert_eq!(pr.u8().unwrap(), 0xFF);
+        assert_eq!(pr.remaining(), 0);
+    }
+
+    #[test]
+    fn phase3_player_chat_monotonic_global_index_and_player_list_routing() {
+        use crate::wire::{read_nbt_value, write_nbt_value, NbtValue};
+        use std::collections::BTreeMap;
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // PLAYER_CHAT packet (unsigned, no unsigned_content, PASS_THROUGH, registry ChatType 1).
+        let mut chat = Writer::new();
+        chat.uuid(0x0102);
+        chat.varint(0);
+        chat.bool(false);
+        chat.string("hi");
+        chat.i64(100);
+        chat.i64(200);
+        chat.varint(0);
+        chat.bool(false);
+        chat.varint(0);
+        chat.varint(1);
+        write_nbt_text(&mut chat, "Alice");
+        chat.bool(false);
+
+        for expected_idx in [0, 1, 2] {
+            let act = translate_s2c(&mut ctx, s2c_767::PLAYER_CHAT, &chat.data, &reg).unwrap();
+            assert_eq!(act.forward[0].0, s2c_777::PLAYER_CHAT);
+            let mut r = Reader::new(&act.forward[0].1);
+            assert_eq!(r.varint().unwrap(), expected_idx);
+            assert_eq!(r.uuid().unwrap(), 0x0102);
+        }
+        assert_eq!(ctx.chat_global_index, 3);
+
+        // DISGUISED_CHAT routes and rewrites legacy text component.
+        let mut click = BTreeMap::new();
+        click.insert("action".to_owned(), NbtValue::String("run_command".to_owned()));
+        click.insert("value".to_owned(), NbtValue::String("/help".to_owned()));
+        let mut msg = BTreeMap::new();
+        msg.insert("text".to_owned(), NbtValue::String("click".to_owned()));
+        msg.insert("clickEvent".to_owned(), NbtValue::Compound(click));
+        let mut dchat = Writer::new();
+        write_nbt_value(&mut dchat, &NbtValue::Compound(msg));
+        dchat.varint(1);
+        write_nbt_text(&mut dchat, "Bot");
+        dchat.bool(false);
+        let d_act = translate_s2c(&mut ctx, s2c_767::DISGUISED_CHAT, &dchat.data, &reg).unwrap();
+        assert_eq!(d_act.forward[0].0, s2c_777::DISGUISED_CHAT);
+        let mut dr = Reader::new(&d_act.forward[0].1);
+        let NbtValue::Compound(m) = read_nbt_value(&mut dr).unwrap() else {
+            panic!("expected compound");
+        };
+        assert!(m.contains_key("click_event"));
+        assert!(!m.contains_key("clickEvent"));
+
+        // PLAYER_INFO_UPDATE & PLAYER_INFO_REMOVE route cleanly.
+        let mut upd = Writer::new();
+        upd.u8(0x08); // UPDATE_LISTED
+        upd.varint(1);
+        upd.uuid(0xABCD);
+        upd.bool(true);
+        let upd_act = translate_s2c(&mut ctx, s2c_767::PLAYER_INFO_UPDATE, &upd.data, &reg).unwrap();
+        assert_eq!(upd_act.forward, vec![(s2c_777::PLAYER_INFO_UPDATE, upd.data)]);
+
+        let mut rm = Writer::new();
+        rm.varint(1);
+        rm.uuid(0xABCD);
+        let rm_act = translate_s2c(&mut ctx, s2c_767::PLAYER_INFO_REMOVE, &rm.data, &reg).unwrap();
+        assert_eq!(rm_act.forward, vec![(s2c_777::PLAYER_INFO_REMOVE, rm.data)]);
+    }
+
+    #[test]
+    fn phase3_block_event_level_event_and_set_equipment() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // BLOCK_EVENT: minecraft:chain (309 -> 400).
+        let mut be = Writer::new();
+        be.i64(0x0102_0304_0506_0708);
+        be.u8(1);
+        be.u8(2);
+        be.varint(309);
+        let be_act = translate_s2c(&mut ctx, s2c_767::BLOCK_EVENT, &be.data, &reg).unwrap();
+        assert_eq!(be_act.forward[0].0, s2c_777::BLOCK_EVENT);
+        let mut ber = Reader::new(&be_act.forward[0].1);
+        assert_eq!(ber.i64().unwrap(), 0x0102_0304_0506_0708);
+        assert_eq!(ber.u8().unwrap(), 1);
+        assert_eq!(ber.u8().unwrap(), 2);
+        assert_eq!(ber.varint().unwrap(), 400);
+        assert_eq!(ber.remaining(), 0);
+
+        // LEVEL_EVENT 2001 remaps dandelion state 2075 -> 3813.
+        let mut le = Writer::new();
+        le.i32(2001);
+        le.i64(0x1122);
+        le.i32(2_075);
+        le.bool(false);
+        let le_act = translate_s2c(&mut ctx, s2c_767::LEVEL_EVENT, &le.data, &reg).unwrap();
+        assert_eq!(le_act.forward[0].0, s2c_777::LEVEL_EVENT);
+        let mut ler = Reader::new(&le_act.forward[0].1);
+        assert_eq!(ler.i32().unwrap(), 2001);
+        assert_eq!(ler.i64().unwrap(), 0x1122);
+        assert_eq!(ler.i32().unwrap(), 3_813);
+        assert!(!ler.bool().unwrap());
+        assert_eq!(ler.remaining(), 0);
+
+        // Non-2001 LEVEL_EVENT preserves data verbatim.
+        let mut le2 = Writer::new();
+        le2.i32(1000);
+        le2.i64(0x1122);
+        le2.i32(2_075);
+        le2.bool(true);
+        let le2_act = translate_s2c(&mut ctx, s2c_767::LEVEL_EVENT, &le2.data, &reg).unwrap();
+        assert_eq!(le2_act.forward, vec![(s2c_777::LEVEL_EVENT, le2.data)]);
+
+        // SET_EQUIPMENT routes and translates slot item ID (42 -> 69 in 777).
+        let mut eq = Writer::new();
+        eq.varint(77);
+        eq.u8(0); // mainhand, last entry
+        eq.varint(1); // count
+        eq.varint(42); // 767 item ID
+        eq.varint(0); // added
+        eq.varint(0); // removed
+        let eq_act = translate_s2c(&mut ctx, s2c_767::SET_EQUIPMENT, &eq.data, &reg).unwrap();
+        assert_eq!(eq_act.forward[0].0, s2c_777::SET_EQUIPMENT);
+        let mut eqr = Reader::new(&eq_act.forward[0].1);
+        assert_eq!(eqr.varint().unwrap(), 77);
+        assert_eq!(eqr.u8().unwrap(), 0);
+        assert_eq!(eqr.varint().unwrap(), 1);
+        assert_eq!(eqr.varint().unwrap(), 69);
+        assert_eq!(eqr.varint().unwrap(), 0);
+        assert_eq!(eqr.varint().unwrap(), 0);
+        assert_eq!(eqr.remaining(), 0);
+    }
+
+    #[test]
+    fn phase3_chunk_block_entities_and_block_entity_data() {
+        use crate::wire::{read_nbt_value, write_nbt_value, NbtValue};
+        use std::collections::BTreeMap;
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.section_count = 0;
+
+        // Build sign NBT with JSON legacy clickEvent text.
+        let mut front = BTreeMap::new();
+        front.insert(
+            "messages".to_owned(),
+            NbtValue::List(vec![NbtValue::String(
+                r#"{"text":"Hello","clickEvent":{"action":"run_command","value":"/hi"}}"#.to_owned(),
+            )]),
+        );
+        let mut sign_nbt = BTreeMap::new();
+        sign_nbt.insert("front_text".to_owned(), NbtValue::Compound(front));
+        let sign_nbt = NbtValue::Compound(sign_nbt);
+
+        // LEVEL_CHUNK_WITH_LIGHT with 3 block entities:
+        // 1) shulker_box (23 -> 24)
+        // 2) bed (24 -> skipped!)
+        // 3) sign (7 -> 7, JSON text rewritten)
+        let mut chunk = Writer::new();
+        chunk.i32(0); // x
+        chunk.i32(0); // z
+        chunk.u8(0); // empty heightmaps NBT (TAG_End)
+        chunk.byte_array(&[]); // 0 sections
+        chunk.varint(3); // be_count = 3
+        // shulker_box
+        chunk.u8(0x12);
+        chunk.i16(64);
+        chunk.varint(23);
+        write_nbt_value(&mut chunk, &NbtValue::Compound(BTreeMap::new()));
+        // bed (removed in 777)
+        chunk.u8(0x34);
+        chunk.i16(65);
+        chunk.varint(24);
+        write_nbt_value(&mut chunk, &NbtValue::Compound(BTreeMap::new()));
+        // sign
+        chunk.u8(0x56);
+        chunk.i16(66);
+        chunk.varint(7);
+        write_nbt_value(&mut chunk, &sign_nbt);
+        // Empty light masks & layers
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.varint(0);
+        chunk.varint(0);
+
+        let chunk_act =
+            translate_s2c(&mut ctx, s2c_767::LEVEL_CHUNK_WITH_LIGHT, &chunk.data, &reg).unwrap();
+        assert_eq!(chunk_act.forward[0].0, s2c_777::LEVEL_CHUNK_WITH_LIGHT);
+        let mut cr = Reader::new(&chunk_act.forward[0].1);
+        assert_eq!(cr.i32().unwrap(), 0);
+        assert_eq!(cr.i32().unwrap(), 0);
+        assert_eq!(cr.varint().unwrap(), 0); // 0 heightmaps
+        assert_eq!(cr.byte_array(16).unwrap(), Vec::<u8>::new()); // 0 sections
+        assert_eq!(cr.varint().unwrap(), 2); // bed skipped -> count adjusted 3 -> 2
+        // Entry 1: shulker_box remapped 23 -> 24
+        assert_eq!(cr.u8().unwrap(), 0x12);
+        assert_eq!(cr.i16().unwrap(), 64);
+        assert_eq!(cr.varint().unwrap(), 24);
+        assert_eq!(
+            read_nbt_value(&mut cr).unwrap(),
+            NbtValue::Compound(BTreeMap::new())
+        );
+        // Entry 2: sign stays 7 and JSON clickEvent -> click_event
+        assert_eq!(cr.u8().unwrap(), 0x56);
+        assert_eq!(cr.i16().unwrap(), 66);
+        assert_eq!(cr.varint().unwrap(), 7);
+        let NbtValue::Compound(out_sign) = read_nbt_value(&mut cr).unwrap() else {
+            panic!("expected sign compound");
+        };
+        let Some(NbtValue::Compound(out_front)) = out_sign.get("front_text") else {
+            panic!("expected front_text");
+        };
+        let Some(NbtValue::List(msgs)) = out_front.get("messages") else {
+            panic!("expected messages list");
+        };
+        let NbtValue::Compound(line0) = &msgs[0] else {
+            panic!("expected rewritten compound line");
+        };
+        assert_eq!(line0.get("text"), Some(&NbtValue::String("Hello".to_owned())));
+        assert!(line0.contains_key("click_event"));
+        assert!(!line0.contains_key("clickEvent"));
+
+        // BLOCK_ENTITY_DATA: shulker_box (23 -> 24) forwarded; bed (24) dropped.
+        let mut bed = Writer::new();
+        bed.i64(0x1234);
+        bed.varint(24);
+        write_nbt_value(&mut bed, &NbtValue::Compound(BTreeMap::new()));
+        let bed_act = translate_s2c(&mut ctx, s2c_767::BLOCK_ENTITY_DATA, &bed.data, &reg).unwrap();
+        assert!(bed_act.forward.is_empty());
+
+        let mut shulker = Writer::new();
+        shulker.i64(0x5678);
+        shulker.varint(23);
+        write_nbt_value(&mut shulker, &NbtValue::End); // upgraded to empty compound
+        let sh_act =
+            translate_s2c(&mut ctx, s2c_767::BLOCK_ENTITY_DATA, &shulker.data, &reg).unwrap();
+        assert_eq!(sh_act.forward.len(), 1);
+        assert_eq!(sh_act.forward[0].0, s2c_777::BLOCK_ENTITY_DATA);
+        let mut sr = Reader::new(&sh_act.forward[0].1);
+        assert_eq!(sr.i64().unwrap(), 0x5678);
+        assert_eq!(sr.varint().unwrap(), 24);
+        assert_eq!(
+            read_nbt_value(&mut sr).unwrap(),
+            NbtValue::Compound(BTreeMap::new())
+        );
+        assert_eq!(sr.remaining(), 0);
     }
 }

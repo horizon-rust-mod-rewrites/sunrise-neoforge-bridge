@@ -82,24 +82,24 @@ Comprehensive implementation roadmap for bridging **Minecraft 1.21.1 / NeoForge 
 
 ## Phase 3 — Multiplayer Visibility, Entity Metadata & World/Block Entities
 
-- [ ] **[P0] Implement `PLAYER_INFO_UPDATE` (`0x3E → 0x47`, S2C) & `PLAYER_INFO_REMOVE` (`0x3D → 0x46`, S2C)** — `src/translate/play.rs:702`
+- [x] **[P0] Implement `PLAYER_INFO_UPDATE` (`0x3E → 0x47`, S2C) & `PLAYER_INFO_REMOVE` (`0x3D → 0x46`, S2C)** — `src/translate/play.rs:702`
   - Forward `PLAYER_INFO_REMOVE` (`List<Uuid>`).
   - Translate `PLAYER_INFO_UPDATE`: convert `UPDATE_LISTED` (`VarInt → bool`), preserve actions `0x01..0x20`, and rewrite `display_name` `TextComponent`s (`sunrise-protocol/src/packets/play/players.rs:108-198`).
-- [ ] **[P0] Implement `PLAYER_CHAT` (`0x39 → 0x42`, S2C) & `DISGUISED_CHAT` (`0x1E → 0x21`, S2C)** — `src/translate/play.rs:702`
+- [x] **[P0] Implement `PLAYER_CHAT` (`0x39 → 0x42`, S2C) & `DISGUISED_CHAT` (`0x1E → 0x21`, S2C)** — `src/translate/play.rs:702`
   - Prepend `global_index: VarInt` (monotonic counter) to `PLAYER_CHAT` (`players.rs:70-82`) and translate `TextComponent`s in both packets.
-- [ ] **[P0] Implement `SET_ENTITY_DATA` (`0x58 → 0x65`, S2C)** — `src/translate/play.rs:702`
+- [x] **[P0] Implement `SET_ENTITY_DATA` (`0x58 → 0x65`, S2C)** — `src/translate/play.rs:702`
   - Track `entity_id → entity_type` on `ADD_ENTITY` (clean up on `REMOVE_ENTITIES` / `RESPAWN`).
   - Remap serializer IDs (`767` `0..=30` → `777` `0..=43`, `sunrise-protocol/src/entity_data.rs:445-490`): `0..=15` unchanged; `16` `compound_tag` removed (shifts `17..=22` down by `-1`: `particle 17→16`, `particles 18→17`, `villager_data 19→18`, `opt_uint 20→19`, `pose 21→20`, `cat_variant 22→21`; `wolf_variant 23→25`, `frog_variant 24→27`, `opt_global_pos 25→33`, `painting_variant 26→34`, `sniffer_state 27→35`, `armadillo_state 28→36`, `vector3 29→39`, `quaternion 30→40`).
   - Remap class-specific data indices (`sunrise-sim/src/store/classes_generated.rs`):
     - `AgeableMob` subclasses: `+1` shift at index `>= 17` (`17: age_locked` inserted).
     - `Player` (`AvatarC`/`PlayerC`): `main_hand` (`Byte` → serializer `42: HUMANOID_ARM`), shoulder parrots `19`/`20` (`CompoundTag` → drop or convert to `19: OPTIONAL_UNSIGNED_INT`).
   - Translate embedded `ItemStack` (serializer `7`), `BlockState`/`OptBlockState` (`14`/`15`), `Component`/`OptComponent` (`5`/`6`), and `Particle`/`Particles` (`16`/`17`).
-- [ ] **[P1] Implement `SET_EQUIPMENT` (`0x5B → 0x68`, S2C)** — `src/translate/play.rs:702`
+- [x] **[P1] Implement `SET_EQUIPMENT` (`0x5B → 0x68`, S2C)** — `src/translate/play.rs:702`
   - Loop `(slot_byte: i8, item: Slot)` until `(slot_byte & 0x80) == 0`; slots `0..=6` map 1:1 (`sunrise-core/src/equipment_slot.rs:3-12`); translate each `Slot` via `DataComponentPatch`.
-- [ ] **[P2] Remap `block_entity_type` in `LEVEL_CHUNK_WITH_LIGHT` (`0x27 → 0x2E`) & implement `BLOCK_ENTITY_DATA` (`0x07 → 0x06`, S2C)** — `src/translate/play.rs:702, 840-848`
+- [x] **[P2] Remap `block_entity_type` in `LEVEL_CHUNK_WITH_LIGHT` (`0x27 → 0x2E`) & implement `BLOCK_ENTITY_DATA` (`0x07 → 0x06`, S2C)** — `src/translate/play.rs:702, 840-848`
   - Remap `block_entity_type` IDs (`sunrise-world/src/block_entity_types.rs:4-54`): `0..=9` unchanged; `10..=37` shifted `+1` (`10: creaking_heart` inserted); `38..=42` shifted `+2` (`39: shelf` inserted).
   - Translate embedded NBT `TextComponent`s (sign `front_text`/`back_text`) and item `components` where present.
-- [ ] **[P2] Remap block/state IDs in `BLOCK_EVENT`, `LEVEL_EVENT` & `ADD_ENTITY`** — `src/translate/play.rs:662-669, 1076-1110`
+- [x] **[P2] Remap block/state IDs in `BLOCK_EVENT`, `LEVEL_EVENT` & `ADD_ENTITY`** — `src/translate/play.rs:662-669, 1076-1110`
   - `BLOCK_EVENT` (`0x08 → 0x07`): remap `block: VarInt`.
   - `LEVEL_EVENT` (`0x28 → 0x2F`): remap `data: i32` via `remap_block_state` when `event == 2001` (block break particles).
   - `ADD_ENTITY` (`0x01 → 0x01`): remap `data: VarInt` via `remap_block_state` when `entity_type == falling_block`.

@@ -1,13 +1,16 @@
 //! Bidirectional `767 <-> 777` protocol translator across Handshake, Status, Login,
 //! Configuration, and Play states.
 
+pub mod block_entities;
 pub mod configuration;
 pub mod containers;
+pub mod entity_data;
 pub mod handshake;
 pub mod item;
 pub mod login;
 pub mod particle;
 pub mod play;
+pub mod players;
 pub mod registry_data;
 pub mod text;
 
@@ -160,8 +163,7 @@ pub struct ConnectionTranslator {
     pub containers: containers::ContainerShadowCache,
     /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
     pub entities: std::collections::HashMap<i32, i32>,
-    /// Running chat global index counter (populated by upcoming chat translation wave).
-    #[allow(dead_code)]
+    /// Running chat global index counter incremented for each `PLAYER_CHAT` S->C packet.
     pub chat_global_index: i32,
 }
 

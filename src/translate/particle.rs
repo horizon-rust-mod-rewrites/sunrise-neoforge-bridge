@@ -88,7 +88,6 @@ fn pack_opaque_rgb(r: f32, g: f32, b: f32) -> i32 {
 /// determined without a registry codec. Note: for `item` particles carrying an
 /// unknown/modded data component, `item::translate_slot_to_template_767_to_777`
 /// drains the remaining buffer to keep the emitted `ItemStackTemplate` valid.
-#[allow(dead_code)]
 pub fn translate_particle_options_767_to_777(
     r: &mut Reader<'_>,
     w: &mut Writer,

@@ -208,7 +208,6 @@ pub fn rewrite_text_component_nbt(val: NbtValue) -> NbtValue {
 ///
 /// Non-compound inputs become an empty compound because `Style.Serializer.CODEC`
 /// requires a map root.
-#[allow(dead_code)]
 pub fn rewrite_text_style_nbt(val: NbtValue) -> NbtValue {
     match val {
         NbtValue::Compound(mut map) => {
@@ -246,7 +245,6 @@ pub fn translate_text_component_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -
 }
 
 /// Read a boolean-prefixed optional network NBT text component from `r`, rewrite it if present, and write to `w`.
-#[allow(dead_code)]
 pub fn translate_optional_text_component_767_to_777(
     r: &mut Reader<'_>,
     w: &mut Writer,
