@@ -68,11 +68,12 @@ const MAX_ITEM_DEPTH: usize = 64;
 /// - `24` (`minecraft:bed`) -> `None` (removed in `777`)
 /// - `25..=38` (`conduit`..`chiseled_bookshelf`) -> unchanged (`25..=38`; `+1` and `-1` cancel)
 /// - `39..=43` (`brushable_block`..`vault`) -> `+1` (`40..=44`; `shelf` inserted at `39`)
-/// - `>= 44` (modded types) -> `Some(be_type_767)` passthrough
+/// - `>= 44` (unmapped modded types) -> `None` (dropped to avoid colliding with `777` vanilla IDs
+///   `44..=48` or referencing unregistered entries)
 /// - `< 0` -> `None`
 pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
-    if be_type_767 > VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID {
-        return Some(be_type_767);
+    if !(0..=VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID).contains(&be_type_767) {
+        return None;
     }
     map_vanilla_block_entity_type_767_to_777(be_type_767)
 }
@@ -80,8 +81,9 @@ pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
 /// Translate `BLOCK_ENTITY_DATA` (`0x07` in `767` -> `6` in `777`).
 ///
 /// Reads `(pos: i64, be_type: VarInt, nbt)`. Returns `Ok(None)` when the block entity type was
-/// removed in `777` (currently `minecraft:bed`, ID `24`). Empty (`NbtValue::End`) or non-compound
-/// roots are upgraded to an empty `NbtValue::Compound` because `777` uses `TrustedCompound`.
+/// removed in `777` (currently `minecraft:bed`, ID `24`) or is an unmapped modded type (`>= 44`).
+/// Empty (`NbtValue::End`) or non-compound roots are upgraded to an empty `NbtValue::Compound`
+/// because `777` uses `TrustedCompound`.
 pub fn translate_block_entity_data_767_to_777(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
     let pos = r.i64()?;
@@ -853,9 +855,9 @@ mod tests {
         for id in 39..=43 {
             assert_eq!(translate_block_entity_type_767_to_777(id), Some(id + 1));
         }
-        // Modded IDs >= 44 pass through.
-        for id in [44, 45, 49, 100, 512] {
-            assert_eq!(translate_block_entity_type_767_to_777(id), Some(id));
+        // Unmapped modded IDs >= 44 dropped to avoid colliding with 777 vanilla IDs 44..=48.
+        for id in [44, 45, 48, 49, 100, 512] {
+            assert_eq!(translate_block_entity_type_767_to_777(id), None);
         }
         // Negative IDs rejected.
         assert_eq!(translate_block_entity_type_767_to_777(-1), None);
@@ -1319,18 +1321,15 @@ mod tests {
             compound([("item", compound([("id", s("minecraft:iron_chain"))]))])
         );
 
-        // Modded type (44 -> 44) passthrough.
-        let raw_mod = build_be_packet(pos, 44, &compound([("custom", NbtValue::Int(7))]));
-        let out_mod = translate_block_entity_data_767_to_777(&raw_mod)
-            .expect("decode")
-            .expect("kept");
-        let mut r = Reader::new(&out_mod);
-        assert_eq!(r.i64().unwrap(), pos);
-        assert_eq!(r.varint().unwrap(), 44);
-        assert_eq!(
-            read_nbt_value(&mut r).unwrap(),
-            compound([("custom", NbtValue::Int(7))])
-        );
+        // Unmapped modded types (44, 50) are dropped to avoid colliding with 777 vanilla IDs.
+        for modded_id in [44, 50] {
+            let raw_mod =
+                build_be_packet(pos, modded_id, &compound([("custom", NbtValue::Int(7))]));
+            assert_eq!(
+                translate_block_entity_data_767_to_777(&raw_mod).expect("decode"),
+                None
+            );
+        }
 
         // Truncated packet returns Err.
         assert!(translate_block_entity_data_767_to_777(&[1, 2, 3]).is_err());

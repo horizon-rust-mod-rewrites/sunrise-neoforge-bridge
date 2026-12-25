@@ -410,18 +410,20 @@ impl RemapTable {
 
     /// Resolve a NeoForge 767 block entity type ID to a Sunrise 777 block entity type ID.
     ///
-    /// Returns `None` for removed `minecraft:bed`, and passes through modded IDs unchanged.
+    /// Returns `None` for removed `minecraft:bed` and for unmapped modded block entity types
+    /// (passing raw modded IDs through would collide with `777` vanilla IDs `44..=48` or
+    /// reference unregistered entries).
     pub fn remap_block_entity_type(&self, be_type_id: i32) -> Option<i32> {
         if let Some(res_id) = self.block_entity_type_ids.get(&be_type_id) {
             if !is_vanilla_id(res_id) {
-                return Some(be_type_id);
+                return None;
             }
             return vanilla_registries::vanilla_block_entity_type_name_to_777(res_id);
         }
         if (0..=VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID).contains(&be_type_id) {
             return vanilla_registries::map_vanilla_block_entity_type_767_to_777(be_type_id);
         }
-        Some(be_type_id)
+        None
     }
 
     /// Resolve a NeoForge 767 potion ID to a Sunrise 777 potion ID.
@@ -653,7 +655,8 @@ mod tests {
 
         assert_eq!(table.remap_block_entity_type(90), Some(1));
         assert_eq!(table.remap_block_entity_type(91), None); // shifted bed
-        assert_eq!(table.remap_block_entity_type(92), Some(92)); // modded passthrough
+        assert_eq!(table.remap_block_entity_type(92), None); // unmapped modded dropped
+        assert_eq!(table.remap_block_entity_type(44), None); // unrecorded modded must not collide with 777 vault=44
         assert_eq!(table.remap_block_entity_type(24), None); // unrecorded bed
         assert_eq!(table.remap_block_entity_type(39), Some(40)); // brushable_block
 

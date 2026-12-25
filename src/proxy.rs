@@ -877,4 +877,70 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_play_packet_that_cannot_be_translated_is_dropped_and_the_session_goes_on() {
+        use crate::translate::play;
+        use crate::wire::{self, Writer};
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for expected in [0x00, 0x00] {
+                assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, expected);
+            }
+            let mut lf = Writer::new();
+            lf.bytes(&[0x44; 16]);
+            lf.string("DropTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, None).unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03);
+            wire::write_frame(&mut sock, 0x03, &[], None).unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03);
+
+            // Both sides are in Play. A cut-off TeleportEntity, then a KeepAlive.
+            wire::write_frame(&mut sock, play::s2c_767::TELEPORT_ENTITY, &[1], None).unwrap();
+            wire::write_frame(&mut sock, play::s2c_767::KEEP_ALIVE, &[7; 8], None).unwrap();
+
+            // The client's cut-off MovePlayerPos never arrives, but its KeepAlive does.
+            let (id, payload) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, play::c2s_767::KEEP_ALIVE);
+            assert_eq!(payload, vec![7; 8]);
+        });
+
+        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+        let mut hello = Writer::new();
+        hello.string("DropTester");
+        hello.bytes(&[0x44; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x02);
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // Query
+        let mut offer = Writer::new();
+        offer.string("sunrise:payloads");
+        offer.bytes(&[0x01, 0x01, 0x00]);
+        wire::write_frame(&mut client, 0x02, &offer.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // Offer
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x03); // Finish
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+
+        let (id, payload) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, play::s2c_777::KEEP_ALIVE);
+        assert_eq!(payload, vec![7; 8]);
+        wire::write_frame(&mut client, play::c2s_777::MOVE_PLAYER_POS, &[1], None).unwrap();
+        wire::write_frame(&mut client, play::c2s_777::KEEP_ALIVE, &[7; 8], None).unwrap();
+        drop(client);
+        server_thread.join().unwrap();
+    }
 }
