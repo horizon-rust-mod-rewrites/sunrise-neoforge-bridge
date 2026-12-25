@@ -230,7 +230,11 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             let step = {
                 let mut tr = lock_or_recover(&c2s_translator);
                 let prev = tr.c2s_state;
-                match tr.translate_c2s(packet_id, &payload) {
+                let Ok(reg) = global_registry().read() else {
+                    eprintln!("[nf-bridge] c2s global_registry lock poisoned (state={prev:?})");
+                    break 'c2s;
+                };
+                match tr.translate_c2s(packet_id, &payload, &reg) {
                     Ok(actions) => {
                         let entered = if prev != ProtocolState::Play
                             && tr.c2s_state == ProtocolState::Play

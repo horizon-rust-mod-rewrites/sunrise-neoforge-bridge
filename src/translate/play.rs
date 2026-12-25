@@ -639,6 +639,8 @@ pub fn translate_s2c(
     payload: &[u8],
     registry: &BridgeRegistry,
 ) -> WireResult<TranslationActions> {
+    let filtered = registry.filter_clientbound_play(packet_id, &ctx.session, payload);
+    let payload = filtered.as_deref().unwrap_or(payload);
     match packet_id {
         s2c_767::BUNDLE_DELIMITER => Ok(TranslationActions::forward_one(
             s2c_777::BUNDLE_DELIMITER,
@@ -2917,7 +2919,7 @@ mod tests {
         assert!(ctx.negotiator.feed_split_part(&last.data).is_err());
 
         // In-flight C2S Play packet must still route to play::translate_c2s (CHAT strips checksum).
-        let chat = ctx.translate_c2s(c2s_777::CHAT, b"hi\x00").unwrap();
+        let chat = ctx.translate_c2s(c2s_777::CHAT, b"hi\x00", &reg).unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hi".to_vec())]);
 
         // Early FinishConfiguration from server is held in pending_finish.
@@ -2935,7 +2937,7 @@ mod tests {
         // C2S ConfigurationAcknowledged transitions c2s_state without clobbering pending_finish
         // or sending a duplicate sunrise:payloads Query.
         let ack = ctx
-            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[])
+            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[], &reg)
             .unwrap();
         assert_eq!(ctx.c2s_state, ProtocolState::Configuration);
         assert!(ack.reply_to_sender.is_empty());
@@ -4934,5 +4936,44 @@ mod tests {
                 vec![1, 0, 0, 0, 0],
             )]
         );
+    }
+
+    #[test]
+    fn play_filters_see_767_payloads_in_both_directions() {
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = BridgeRegistry::new();
+        // A server mod's extra byte after RotateHead's own fields. The filter takes it off.
+        let extra = Arc::clone(&seen);
+        reg.register_clientbound_play_filter(
+            s2c_767::ROTATE_HEAD,
+            Arc::new(move |_, payload| {
+                extra.lock().unwrap().push(payload[2]);
+                Some(payload[..2].to_vec())
+            }),
+        );
+        // Two filters on one packet: the second sees what the first left.
+        reg.register_serverbound_play_filter(
+            c2s_767::SET_CARRIED_ITEM,
+            Arc::new(|_, payload| Some(vec![payload[0], payload[1] + 1])),
+        );
+        reg.register_serverbound_play_filter(
+            c2s_767::SET_CARRIED_ITEM,
+            Arc::new(|_, payload| (payload[1] == 4).then(|| vec![0, 8])),
+        );
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+
+        let head = ctx.translate_s2c(s2c_767::ROTATE_HEAD, &[9, 32, 1], &reg).unwrap();
+        assert_eq!(head.forward, vec![(s2c_777::ROTATE_HEAD, vec![9, 32])]);
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+
+        for (slot, expected) in [(2, 3), (3, 8)] {
+            let sent = ctx.translate_c2s(c2s_777::SET_CARRIED_ITEM, &[0, slot], &reg).unwrap();
+            assert_eq!(sent.forward, vec![(c2s_767::SET_CARRIED_ITEM, vec![0, expected])]);
+        }
+        let other = ctx.translate_c2s(c2s_777::KEEP_ALIVE, &[0; 8], &reg).unwrap();
+        assert_eq!(other.forward, vec![(c2s_767::KEEP_ALIVE, vec![0; 8])]);
     }
 }

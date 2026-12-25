@@ -138,6 +138,12 @@ Every public signature uses only `std` types and `#[non_exhaustive]` bridge stru
 - `register_config_channel(spec, handler)`
 - `register_play_channel(spec, handler)`
 
+### Vanilla Play Packet Filters
+- `register_clientbound_play_filter(packet_id, filter)`: sees the 767 payload before the bridge translates it, including fields a server mod added
+- `register_serverbound_play_filter(packet_id, filter)`: sees the 767 payload after the bridge translated it
+
+Both take a 1.21.1 (767) packet ID and an `Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>>`. `Some` replaces the payload, `None` leaves it.
+
 ### Content Mappers (Namespace-Scoped)
 - `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`)
 - `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`)
