@@ -234,7 +234,11 @@ impl NeoForgeNegotiator {
                 replies: Vec::new(),
             }),
             CHANNEL_NEOFORGE_REGISTRY_SNAPSHOT => {
-                let _ = parse_frozen_registry_snapshot(body, remap);
+                if let Err(e) = parse_frozen_registry_snapshot(body, remap) {
+                    eprintln!(
+                        "[nf-bridge] failed to parse neoforge:frozen_registry snapshot: {e}"
+                    );
+                }
                 Ok(PayloadOutcome::Handled {
                     replies: Vec::new(),
                 })
@@ -277,6 +281,8 @@ impl NeoForgeNegotiator {
 
     /// Feed a `neoforge:split` fragment (`VarInt(len) || marker(1=First,0=Middle,2=Last) || content`).
     pub fn feed_split_part(&mut self, body: &[u8]) -> WireResult<PayloadOutcome> {
+        const MAX_SPLIT_PACKET_SIZE: usize = 8 * 1_048_576;
+
         let mut r = Reader::new(body);
         let len = r.count(1_048_577)?;
         if len < 2 {
@@ -288,6 +294,11 @@ impl NeoForgeNegotiator {
 
         match marker {
             1 => {
+                if content.len() > MAX_SPLIT_PACKET_SIZE {
+                    self.split_buf.clear();
+                    self.split_active = false;
+                    return Err(WireError::LimitExceeded("reassembled neoforge:split packet"));
+                }
                 self.split_buf.clear();
                 self.split_buf.extend_from_slice(content);
                 self.split_active = true;
@@ -301,7 +312,7 @@ impl NeoForgeNegotiator {
                         "middle neoforge:split fragment without first",
                     ));
                 }
-                if self.split_buf.len() + content.len() > 8 * 1_048_576 {
+                if self.split_buf.len().saturating_add(content.len()) > MAX_SPLIT_PACKET_SIZE {
                     self.split_buf.clear();
                     self.split_active = false;
                     return Err(WireError::LimitExceeded("reassembled neoforge:split packet"));
@@ -316,6 +327,11 @@ impl NeoForgeNegotiator {
                     return Err(WireError::LimitExceeded(
                         "last neoforge:split fragment without first",
                     ));
+                }
+                if self.split_buf.len().saturating_add(content.len()) > MAX_SPLIT_PACKET_SIZE {
+                    self.split_buf.clear();
+                    self.split_active = false;
+                    return Err(WireError::LimitExceeded("reassembled neoforge:split packet"));
                 }
                 self.split_buf.extend_from_slice(content);
                 self.split_active = false;
@@ -458,17 +474,17 @@ pub fn decode_setup_failed_summary(bytes: &[u8]) -> WireResult<String> {
 
 /// Parse a `neoforge:frozen_registry` (`RegistryPayload`) snapshot into `RemapTable`.
 ///
-/// NeoForge 21.1.248 `RegistrySnapshot` wire layout:
+/// NeoForge 21.1.248 `RegistrySnapshot.STREAM_CODEC` wire layout:
 /// - `registry_name: ResourceLocation (String)`
-/// - `ids: Map<ResourceLocation, VarInt>`
+/// - `ids: Map<VarInt, ResourceLocation>`
 /// - `aliases: Map<ResourceLocation, ResourceLocation>` (ignored here)
 pub fn parse_frozen_registry_snapshot(bytes: &[u8], remap: &mut RemapTable) -> WireResult<()> {
     let mut r = Reader::new(bytes);
     let registry_name = r.string(256)?;
     let id_count = r.count(262_144)?;
     for _ in 0..id_count {
-        let entry_name = r.string(256)?;
         let numeric_id = r.varint()?;
+        let entry_name = r.string(256)?;
         if numeric_id < 0 {
             continue;
         }
@@ -476,7 +492,27 @@ pub fn parse_frozen_registry_snapshot(bytes: &[u8], remap: &mut RemapTable) -> W
             "minecraft:block" => remap.record_block_registry(numeric_id as u32, entry_name),
             "minecraft:item" => remap.record_item(numeric_id, entry_name),
             "minecraft:entity_type" => remap.record_entity(numeric_id, entry_name),
+            "minecraft:fluid" => remap.record_fluid(numeric_id, entry_name),
+            "minecraft:mob_effect" => remap.record_mob_effect(numeric_id, entry_name),
+            "minecraft:attribute" => remap.record_attribute(numeric_id, entry_name),
+            "minecraft:menu" => remap.record_menu(numeric_id, entry_name),
+            "minecraft:particle_type" => remap.record_particle(numeric_id, entry_name),
+            "minecraft:sound_event" => remap.record_sound(numeric_id, entry_name),
+            "minecraft:block_entity_type" => {
+                remap.record_block_entity_type(numeric_id, entry_name);
+            }
+            "minecraft:potion" => remap.record_potion(numeric_id, entry_name),
             _ => {}
+        }
+    }
+    if registry_name == "minecraft:block" {
+        remap.rebuild_block_states_from_registry();
+    }
+    if r.remaining() > 0 {
+        let alias_count = r.count(262_144)?;
+        for _ in 0..alias_count {
+            let _ = r.string(256)?;
+            let _ = r.string(256)?;
         }
     }
     Ok(())
@@ -582,5 +618,129 @@ mod tests {
         ));
         let final_out = neg.feed_split_part(&make_frag(2, b"ghi")).unwrap();
         assert_eq!(final_out, PayloadOutcome::ReassembledPacket(b"abcdefghi".to_vec()));
+    }
+
+    #[test]
+    fn split_packet_rejects_overflow_on_first_middle_and_last_markers() {
+        let make_frag = |marker: u8, len: usize| {
+            let mut w = Writer::with_capacity(len + 6);
+            w.varint((len + 1) as i32);
+            w.u8(marker);
+            w.data.resize(w.data.len() + len, 0xAA);
+            w.data
+        };
+
+        // Marker 1 (First) > 8 MiB is rejected (per-fragment 1 MiB guard and MAX_SPLIT_PACKET_SIZE).
+        let mut neg = NeoForgeNegotiator::new();
+        let err = neg
+            .feed_split_part(&make_frag(1, 8 * 1_048_576 + 1))
+            .unwrap_err();
+        assert!(matches!(err, WireError::LimitExceeded(_)));
+        assert!(!neg.split_active);
+        assert!(neg.split_buf.is_empty());
+
+        // Marker 0 (Middle) overflowing 8 MiB rejects and resets split_active / split_buf.
+        let mut neg = NeoForgeNegotiator::new();
+        let one_mib = make_frag(1, 1_048_576);
+        let mid_mib = make_frag(0, 1_048_576);
+        neg.feed_split_part(&one_mib).unwrap();
+        for _ in 0..7 {
+            neg.feed_split_part(&mid_mib).unwrap();
+        }
+        assert!(neg.split_active);
+        let err = neg.feed_split_part(&make_frag(0, 1)).unwrap_err();
+        assert_eq!(
+            err,
+            WireError::LimitExceeded("reassembled neoforge:split packet")
+        );
+        assert!(!neg.split_active);
+        assert!(neg.split_buf.is_empty());
+
+        // Marker 2 (Last) overflowing 8 MiB rejects and resets split_active / split_buf.
+        neg.feed_split_part(&one_mib).unwrap();
+        for _ in 0..7 {
+            neg.feed_split_part(&mid_mib).unwrap();
+        }
+        assert!(neg.split_active);
+        let err = neg.feed_split_part(&make_frag(2, 1)).unwrap_err();
+        assert_eq!(
+            err,
+            WireError::LimitExceeded("reassembled neoforge:split packet")
+        );
+        assert!(!neg.split_active);
+        assert!(neg.split_buf.is_empty());
+    }
+
+    #[test]
+    fn parses_frozen_registry_snapshot_with_varint_key_aliases_and_block_states() {
+        let mut remap = RemapTable::new();
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper(
+            "create".into(),
+            Arc::new(|name| (name == "create:cogwheel").then_some(500)),
+        );
+
+        // Block snapshot: (VarInt, ResourceLocation) entries + trailing alias map.
+        let mut block_snap = Writer::new();
+        block_snap.string("minecraft:block");
+        block_snap.varint(3);
+        block_snap.varint(0);
+        block_snap.string("minecraft:air");
+        block_snap.varint(1);
+        block_snap.string("minecraft:stone");
+        block_snap.varint(1_060);
+        block_snap.string("create:cogwheel");
+        // Trailing aliases: Map<ResourceLocation, ResourceLocation>
+        block_snap.varint(1);
+        block_snap.string("create:old_cog");
+        block_snap.string("create:cogwheel");
+        parse_frozen_registry_snapshot(&block_snap.data, &mut remap).unwrap();
+
+        assert_eq!(remap.block_registry_name(1_060), Some("create:cogwheel"));
+        assert_eq!(
+            remap.remap_block_state(crate::remap::VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1, &reg),
+            500
+        );
+
+        // Shifted item snapshot + trailing aliases.
+        let mut item_snap = Writer::new();
+        item_snap.string("minecraft:item");
+        item_snap.varint(1);
+        item_snap.varint(557);
+        item_snap.string("minecraft:diamond");
+        item_snap.varint(1);
+        item_snap.string("minecraft:old_diamond");
+        item_snap.string("minecraft:diamond");
+        parse_frozen_registry_snapshot(&item_snap.data, &mut remap).unwrap();
+        assert_eq!(remap.remap_item(557, &reg), 1_012);
+
+        // Secondary registries.
+        let write_single = |registry: &str, id: i32, name: &str| {
+            let mut w = Writer::new();
+            w.string(registry);
+            w.varint(1);
+            w.varint(id);
+            w.string(name);
+            w.varint(0);
+            w.data
+        };
+        parse_frozen_registry_snapshot(&write_single("minecraft:fluid", 10, "minecraft:lava"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:mob_effect", 40, "minecraft:poison"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:attribute", 50, "minecraft:generic.max_health"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:menu", 60, "minecraft:furnace"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:particle_type", 70, "minecraft:flame"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:sound_event", 80, "create:steam"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:block_entity_type", 90, "minecraft:bed"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:potion", 100, "minecraft:healing"), &mut remap).unwrap();
+
+        assert_eq!(remap.remap_fluid(10), 4);
+        assert_eq!(remap.remap_mob_effect(40), 18);
+        assert_eq!(remap.remap_attribute(50), 23);
+        assert_eq!(remap.remap_menu(60), 14);
+        assert_eq!(remap.remap_particle(70), 39);
+        assert_eq!(remap.remap_sound(80), None);
+        assert_eq!(remap.sound_resource_name(80).as_deref(), Some("create:steam"));
+        assert_eq!(remap.remap_block_entity_type(90), None);
+        assert_eq!(remap.remap_potion(100), 24);
     }
 }

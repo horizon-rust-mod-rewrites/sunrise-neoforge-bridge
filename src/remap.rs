@@ -22,6 +22,10 @@ use crate::vanilla_map::{
     map_vanilla_block_state_767_to_777, map_vanilla_entity_767_to_777,
     map_vanilla_item_767_to_777,
 };
+use crate::vanilla_registries;
+
+/// Highest vanilla `1.21.1` (`767`) `minecraft:block_entity_type` protocol ID (`44` entries: `0..=43`).
+const VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID: i32 = 43;
 
 /// Per-connection registry ID table populated from NeoForge `neoforge:frozen_registry` snapshots.
 #[derive(Debug, Default, Clone)]
@@ -32,8 +36,18 @@ pub struct RemapTable {
     /// Explicit block *state* ID -> `"namespace:path"` mappings for modded block states
     /// (`> VANILLA_1_21_1_MAX_BLOCK_STATE_ID`).
     block_state_ids: HashMap<u32, String>,
+    /// Shifted vanilla `767` block state ID -> default vanilla `767` block state ID.
+    shifted_vanilla_block_states: HashMap<u32, u32>,
     item_ids: HashMap<i32, String>,
     entity_ids: HashMap<i32, String>,
+    fluid_ids: HashMap<i32, String>,
+    mob_effect_ids: HashMap<i32, String>,
+    attribute_ids: HashMap<i32, String>,
+    menu_ids: HashMap<i32, String>,
+    particle_ids: HashMap<i32, String>,
+    sound_ids: HashMap<i32, String>,
+    block_entity_type_ids: HashMap<i32, String>,
+    potion_ids: HashMap<i32, String>,
 }
 
 impl RemapTable {
@@ -69,14 +83,109 @@ impl RemapTable {
         self.entity_ids.insert(numeric_id, resource_id);
     }
 
+    /// Record a fluid numeric ID -> `"namespace:path"` mapping.
+    pub fn record_fluid(&mut self, numeric_id: i32, resource_id: String) {
+        self.fluid_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a mob effect numeric ID -> `"namespace:path"` mapping.
+    pub fn record_mob_effect(&mut self, numeric_id: i32, resource_id: String) {
+        self.mob_effect_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record an attribute numeric ID -> `"namespace:path"` mapping.
+    pub fn record_attribute(&mut self, numeric_id: i32, resource_id: String) {
+        self.attribute_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a menu type numeric ID -> `"namespace:path"` mapping.
+    pub fn record_menu(&mut self, numeric_id: i32, resource_id: String) {
+        self.menu_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a particle type numeric ID -> `"namespace:path"` mapping.
+    pub fn record_particle(&mut self, numeric_id: i32, resource_id: String) {
+        self.particle_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a sound event numeric ID -> `"namespace:path"` mapping.
+    pub fn record_sound(&mut self, numeric_id: i32, resource_id: String) {
+        self.sound_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a block entity type numeric ID -> `"namespace:path"` mapping.
+    pub fn record_block_entity_type(&mut self, numeric_id: i32, resource_id: String) {
+        self.block_entity_type_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Record a potion numeric ID -> `"namespace:path"` mapping.
+    pub fn record_potion(&mut self, numeric_id: i32, resource_id: String) {
+        self.potion_ids.insert(numeric_id, resource_id);
+    }
+
+    /// Rebuild `shifted_vanilla_block_states` and modded `block_state_ids` from the recorded
+    /// `minecraft:block` registry snapshot (`block_registry_ids`), sorted by numeric ID.
+    ///
+    /// - Preserves any manually recorded `block_state_ids` when `block_registry_ids` is empty.
+    /// - Tracks shifted vanilla block state ranges in `shifted_vanilla_block_states` without
+    ///   colliding modded blocks into vanilla `0..=VANILLA_1_21_1_MAX_BLOCK_STATE_ID`.
+    /// - Places modded blocks strictly above `VANILLA_1_21_1_MAX_BLOCK_STATE_ID` (advancing by
+    ///   `1` since exact modded state counts are not carried in `neoforge:frozen_registry`).
+    pub fn rebuild_block_states_from_registry(&mut self) {
+        if self.block_registry_ids.is_empty() {
+            return;
+        }
+        self.block_state_ids.clear();
+        self.shifted_vanilla_block_states.clear();
+
+        let mut entries: Vec<(u32, String)> = self
+            .block_registry_ids
+            .iter()
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut cursor = 0u32;
+        let mut next_modded = VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1;
+        for (_, name) in entries {
+            if is_vanilla_id(&name) {
+                if let Some((default_start, state_count)) =
+                    vanilla_registries::vanilla_block_state_info_767(&name)
+                {
+                    if cursor != default_start {
+                        for offset in 0..state_count {
+                            self.shifted_vanilla_block_states
+                                .insert(cursor.saturating_add(offset), default_start + offset);
+                        }
+                    }
+                    cursor = cursor.saturating_add(state_count);
+                } else {
+                    cursor = cursor.saturating_add(1);
+                }
+            } else {
+                let modded_state = cursor.max(next_modded);
+                self.block_state_ids.insert(modded_state, name);
+                next_modded = modded_state.saturating_add(1);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+    }
+
     /// Resolve a NeoForge 767 block state ID to a Sunrise 777 block state ID.
     ///
+    /// - Shifted vanilla states recorded by [`Self::rebuild_block_states_from_registry`] map
+    ///   through their canonical `767` state ID first.
     /// - Vanilla 1.21.1 block states (`<= VANILLA_1_21_1_MAX_BLOCK_STATE_ID`) always
     ///   translate through the vanilla `767 -> 777` table and never collide with
     ///   modded `minecraft:block` registry IDs.
     /// - Modded block states (`> VANILLA_1_21_1_MAX_BLOCK_STATE_ID`) check explicit
-    ///   `block_state_ids` first, then fall back to `"unknown:block_state_{state_id}"`.
+    ///   `block_state_ids` first, then route to `"{ns}:block_state_{state_id}"` when
+    ///   `block_registry_ids` contains a single modded namespace, and finally fall back
+    ///   to `"unknown:block_state_{state_id}"`.
     pub fn remap_block_state(&self, state_id: u32, registry: &BridgeRegistry) -> u32 {
+        if let Some(&default_767) = self.shifted_vanilla_block_states.get(&state_id) {
+            return map_vanilla_block_state_767_to_777(default_767).unwrap_or(default_767);
+        }
         if state_id <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
             return map_vanilla_block_state_767_to_777(state_id).unwrap_or(state_id);
         }
@@ -88,11 +197,30 @@ impl RemapTable {
             }
             return state_id;
         }
+        if let Some(ns) = self.single_modded_block_namespace() {
+            let namespaced = format!("{ns}:block_state_{state_id}");
+            if let Some(mapped) = registry.map_block(&namespaced) {
+                return mapped;
+            }
+        }
         let synthetic = format!("unknown:block_state_{state_id}");
         if let Some(mapped) = registry.map_block(&synthetic) {
             return mapped;
         }
         state_id
+    }
+
+    /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 block registry ID.
+    pub fn remap_block_registry(&self, block_id: u32, registry: &BridgeRegistry) -> u32 {
+        if let Some(res_id) = self.block_registry_ids.get(&block_id) {
+            if !is_vanilla_id(res_id) {
+                return registry.map_block(res_id).unwrap_or(block_id);
+            }
+            return vanilla_registries::vanilla_block_name_to_777(res_id).unwrap_or_else(|| {
+                vanilla_registries::map_vanilla_block_767_to_777(block_id).unwrap_or(block_id)
+            });
+        }
+        vanilla_registries::map_vanilla_block_767_to_777(block_id).unwrap_or(block_id)
     }
 
     /// Resolve a NeoForge 767 item ID to a Sunrise 777 item ID.
@@ -104,7 +232,9 @@ impl RemapTable {
                 }
                 return item_id;
             }
-            return map_vanilla_item_767_to_777(item_id).unwrap_or(item_id);
+            return vanilla_registries::vanilla_item_name_to_777(res_id)
+                .or_else(|| map_vanilla_item_767_to_777(item_id))
+                .unwrap_or(item_id);
         }
         if (0..=VANILLA_1_21_1_MAX_ITEM_ID).contains(&item_id) {
             return map_vanilla_item_767_to_777(item_id).unwrap_or(item_id);
@@ -118,6 +248,40 @@ impl RemapTable {
         item_id
     }
 
+    /// Resolve the resource name of a NeoForge 767 item ID, preferring the frozen registry.
+    pub fn item_resource_name(&self, item_id: i32) -> Option<String> {
+        if let Some(name) = self.item_ids.get(&item_id) {
+            return Some(name.clone());
+        }
+        vanilla_registries::vanilla_item_767_name(item_id).map(str::to_owned)
+    }
+
+    /// Resolve a Sunrise 777 item ID back to its NeoForge 767 item ID, accounting for shifted
+    /// vanilla IDs when `item_ids` is populated.
+    #[allow(dead_code)]
+    pub fn remap_item_777_to_767(&self, item_777: i32) -> i32 {
+        let Some(default_767) = vanilla_registries::map_vanilla_item_777_to_767(item_777) else {
+            return item_777;
+        };
+        if !self.item_ids.is_empty() {
+            if let Some(expected_name) = vanilla_registries::vanilla_item_767_name(default_767) {
+                if self
+                    .item_ids
+                    .get(&default_767)
+                    .is_some_and(|res_id| same_vanilla_name(res_id, expected_name))
+                {
+                    return default_767;
+                }
+                for (&id_767, res_id) in &self.item_ids {
+                    if same_vanilla_name(res_id, expected_name) {
+                        return id_767;
+                    }
+                }
+            }
+        }
+        default_767
+    }
+
     /// Resolve a NeoForge 767 entity type ID to a Sunrise 777 entity type ID.
     pub fn remap_entity(&self, entity_type_id: i32, registry: &BridgeRegistry) -> i32 {
         if let Some(res_id) = self.entity_ids.get(&entity_type_id) {
@@ -127,7 +291,9 @@ impl RemapTable {
                 }
                 return entity_type_id;
             }
-            return map_vanilla_entity_767_to_777(entity_type_id).unwrap_or(entity_type_id);
+            return vanilla_registries::vanilla_entity_name_to_777(res_id)
+                .or_else(|| map_vanilla_entity_767_to_777(entity_type_id))
+                .unwrap_or(entity_type_id);
         }
         if (0..=VANILLA_1_21_1_MAX_ENTITY_ID).contains(&entity_type_id) {
             return map_vanilla_entity_767_to_777(entity_type_id).unwrap_or(entity_type_id);
@@ -140,6 +306,179 @@ impl RemapTable {
         }
         entity_type_id
     }
+
+    /// Resolve a NeoForge 767 fluid ID to a Sunrise 777 fluid ID.
+    pub fn remap_fluid(&self, fluid_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.fluid_ids,
+            fluid_id,
+            vanilla_registries::vanilla_fluid_name_to_777,
+            vanilla_registries::map_vanilla_fluid_767_to_777,
+        )
+    }
+
+    /// Resolve a NeoForge 767 mob effect ID to a Sunrise 777 mob effect ID.
+    pub fn remap_mob_effect(&self, effect_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.mob_effect_ids,
+            effect_id,
+            vanilla_registries::vanilla_mob_effect_name_to_777,
+            vanilla_registries::map_vanilla_mob_effect_767_to_777,
+        )
+    }
+
+    /// Resolve a Sunrise 777 mob effect ID back to its NeoForge 767 mob effect ID, accounting
+    /// for shifted vanilla IDs when `mob_effect_ids` is populated.
+    pub fn remap_mob_effect_777_to_767(&self, effect_777: i32) -> i32 {
+        let Some(default_767) = vanilla_registries::map_vanilla_mob_effect_777_to_767(effect_777)
+        else {
+            return effect_777;
+        };
+        if !self.mob_effect_ids.is_empty() {
+            if let Some(res_id) = self.mob_effect_ids.get(&default_767) {
+                if is_vanilla_id(res_id)
+                    && vanilla_registries::vanilla_mob_effect_name_to_777(res_id)
+                        == Some(effect_777)
+                {
+                    return default_767;
+                }
+            }
+            for (&id_767, res_id) in &self.mob_effect_ids {
+                if is_vanilla_id(res_id)
+                    && vanilla_registries::vanilla_mob_effect_name_to_777(res_id)
+                        == Some(effect_777)
+                {
+                    return id_767;
+                }
+            }
+        }
+        default_767
+    }
+
+    /// Resolve a NeoForge 767 attribute ID to a Sunrise 777 attribute ID.
+    pub fn remap_attribute(&self, attr_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.attribute_ids,
+            attr_id,
+            vanilla_registries::vanilla_attribute_name_to_777,
+            vanilla_registries::map_vanilla_attribute_767_to_777,
+        )
+    }
+
+    /// Resolve a NeoForge 767 menu type ID to a Sunrise 777 menu type ID.
+    pub fn remap_menu(&self, menu_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.menu_ids,
+            menu_id,
+            vanilla_registries::vanilla_menu_name_to_777,
+            vanilla_registries::map_vanilla_menu_767_to_777,
+        )
+    }
+
+    /// Resolve a NeoForge 767 particle type ID to a Sunrise 777 particle type ID.
+    #[allow(dead_code)]
+    pub fn remap_particle(&self, particle_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.particle_ids,
+            particle_id,
+            vanilla_registries::vanilla_particle_name_to_777,
+            vanilla_registries::map_vanilla_particle_767_to_777,
+        )
+    }
+
+    /// Resolve a NeoForge 767 sound event ID to a Sunrise 777 sound event ID.
+    ///
+    /// Returns `None` for modded sounds or vanilla sounds removed in `26.3` so callers can emit
+    /// an inline `SoundHolder(0, name, None)` using [`Self::sound_resource_name`].
+    #[allow(dead_code)]
+    pub fn remap_sound(&self, sound_id: i32) -> Option<i32> {
+        if let Some(res_id) = self.sound_ids.get(&sound_id) {
+            if !is_vanilla_id(res_id) {
+                return None;
+            }
+            return vanilla_registries::vanilla_sound_name_to_777(res_id);
+        }
+        vanilla_registries::map_vanilla_sound_767_to_777(sound_id)
+    }
+
+    /// Resolve the resource name of a NeoForge 767 sound event ID, preferring the frozen registry.
+    #[allow(dead_code)]
+    pub fn sound_resource_name(&self, sound_id: i32) -> Option<String> {
+        if let Some(name) = self.sound_ids.get(&sound_id) {
+            return Some(name.clone());
+        }
+        vanilla_registries::vanilla_sound_name_767(sound_id).map(str::to_owned)
+    }
+
+    /// Resolve a NeoForge 767 block entity type ID to a Sunrise 777 block entity type ID.
+    ///
+    /// Returns `None` for removed `minecraft:bed`, and passes through modded IDs unchanged.
+    pub fn remap_block_entity_type(&self, be_type_id: i32) -> Option<i32> {
+        if let Some(res_id) = self.block_entity_type_ids.get(&be_type_id) {
+            if !is_vanilla_id(res_id) {
+                return Some(be_type_id);
+            }
+            return vanilla_registries::vanilla_block_entity_type_name_to_777(res_id);
+        }
+        if (0..=VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID).contains(&be_type_id) {
+            return vanilla_registries::map_vanilla_block_entity_type_767_to_777(be_type_id);
+        }
+        Some(be_type_id)
+    }
+
+    /// Resolve a NeoForge 767 potion ID to a Sunrise 777 potion ID.
+    #[allow(dead_code)]
+    pub fn remap_potion(&self, potion_id: i32) -> i32 {
+        remap_vanilla_registry_entry(
+            &self.potion_ids,
+            potion_id,
+            vanilla_registries::vanilla_potion_name_to_777,
+            vanilla_registries::map_vanilla_potion_767_to_777,
+        )
+    }
+
+    fn single_modded_block_namespace(&self) -> Option<&str> {
+        let mut sole: Option<&str> = None;
+        for res_id in self.block_registry_ids.values() {
+            if is_vanilla_id(res_id) {
+                continue;
+            }
+            let ns = res_id.split(':').next()?;
+            match sole {
+                None => sole = Some(ns),
+                Some(existing) if existing == ns => {}
+                Some(_) => return None,
+            }
+        }
+        sole
+    }
+}
+
+fn remap_vanilla_registry_entry(
+    table: &HashMap<i32, String>,
+    id: i32,
+    by_name: fn(&str) -> Option<i32>,
+    by_id: fn(i32) -> Option<i32>,
+) -> i32 {
+    if let Some(res_id) = table.get(&id) {
+        if !is_vanilla_id(res_id) {
+            return id;
+        }
+        return by_name(res_id).or_else(|| by_id(id)).unwrap_or(id);
+    }
+    by_id(id).unwrap_or(id)
+}
+
+#[allow(dead_code)]
+fn same_vanilla_name(candidate: &str, expected_with_prefix: &str) -> bool {
+    if !is_vanilla_id(candidate) {
+        return false;
+    }
+    let cand_path = candidate.strip_prefix("minecraft:").unwrap_or(candidate);
+    let exp_path = expected_with_prefix
+        .strip_prefix("minecraft:")
+        .unwrap_or(expected_with_prefix);
+    cand_path == exp_path
 }
 
 fn is_vanilla_id(res_id: &str) -> bool {
@@ -189,6 +528,138 @@ mod tests {
         assert_eq!(table.remap_entity(3, &reg), 5); // minecraft:armor_stand
         assert_eq!(table.remap_entity(124, &reg), 154); // minecraft:zombie (unrecorded vanilla)
         assert_eq!(table.remap_entity(200, &reg), 5);
+    }
+
+    #[test]
+    fn remaps_shifted_vanilla_items_and_entities_by_name_first() {
+        let mut table = RemapTable::new();
+        // Put minecraft:diamond (normally 805) at shifted ID 557 (normally magenta_concrete).
+        table.record_item(557, "minecraft:diamond".into());
+        // Put minecraft:chain (renamed to iron_chain in 777) at shifted ID 900.
+        table.record_item(900, "minecraft:chain".into());
+        // Put minecraft:zombie (normally 124) at shifted ID 3 (normally armor_stand).
+        table.record_entity(3, "minecraft:zombie".into());
+        // Put minecraft:boat (renamed to oak_boat in 777) at shifted ID 50.
+        table.record_entity(50, "minecraft:boat".into());
+
+        let reg = BridgeRegistry::new();
+        assert_eq!(table.remap_item(557, &reg), 1_012);
+        assert_eq!(table.remap_item(900, &reg), 473);
+        assert_eq!(table.remap_entity(3, &reg), 154);
+        assert_eq!(table.remap_entity(50, &reg), 90);
+
+        // Reverse lookup finds shifted vanilla IDs and preserves resource names.
+        assert_eq!(
+            table.item_resource_name(557).as_deref(),
+            Some("minecraft:diamond")
+        );
+        assert_eq!(
+            table.item_resource_name(805).as_deref(),
+            Some("minecraft:diamond")
+        );
+        assert_eq!(table.remap_item_777_to_767(1_012), 557);
+        assert_eq!(table.remap_item_777_to_767(473), 900);
+        // Unrecorded vanilla item falls back to canonical 777 -> 767 ID.
+        assert_eq!(table.remap_item_777_to_767(691), 557);
+    }
+
+    #[test]
+    fn rebuild_block_states_handles_shifted_vanilla_modded_and_single_namespace_routing() {
+        let mut table = RemapTable::new();
+        // Order swaps dandelion into cursor 0 and stone into cursor 1, then adds two modded blocks.
+        table.record_block_registry(0, "minecraft:dandelion".into()); // default state 2075 (count 1)
+        table.record_block_registry(1, "minecraft:stone".into()); // default state 1 (count 1)
+        table.record_block_registry(1_060, "create:cogwheel".into());
+        table.record_block_registry(1_061, "create:shaft".into());
+        table.rebuild_block_states_from_registry();
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper(
+            "create".into(),
+            Arc::new(|id| match id {
+                "create:cogwheel" => Some(500),
+                "create:shaft" => Some(501),
+                other if other.starts_with("create:block_state_") => Some(777),
+                _ => None,
+            }),
+        );
+        reg.register_fallback_block_mapper(Arc::new(|_| Some(17_013)));
+
+        // Shifted vanilla dandelion at cursor 0 maps to 777 dandelion state 3813.
+        assert_eq!(table.remap_block_state(0, &reg), 3_813);
+        // Stone at cursor 1 remains mapped to 777 stone state 1.
+        assert_eq!(table.remap_block_state(1, &reg), 1);
+        // Vanilla state 2075 is untouched by modded entries (no collision in 0..=26683).
+        assert_eq!(table.remap_block_state(2_075, &reg), 3_813);
+        // Modded blocks start strictly above VANILLA_1_21_1_MAX_BLOCK_STATE_ID.
+        assert_eq!(
+            table.remap_block_state(VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1, &reg),
+            500
+        );
+        assert_eq!(
+            table.remap_block_state(VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 2, &reg),
+            501
+        );
+        // Unmapped overflow state routes to the sole modded namespace ("create").
+        assert_eq!(table.remap_block_state(30_000, &reg), 777);
+
+        // Adding a second modded namespace disables single-namespace routing.
+        table.record_block_registry(1_062, "mekanism:steel_casing".into());
+        assert_eq!(table.remap_block_state(30_000, &reg), 17_013);
+    }
+
+    #[test]
+    fn remaps_secondary_registries_and_removed_entries() {
+        let mut table = RemapTable::new();
+        table.record_fluid(10, "minecraft:water".into());
+        table.record_fluid(11, "create:chocolate".into());
+        table.record_mob_effect(40, "minecraft:poison".into());
+        table.record_attribute(50, "minecraft:generic.max_health".into());
+        table.record_menu(60, "minecraft:furnace".into());
+        table.record_particle(70, "minecraft:flame".into());
+        table.record_sound(80, "minecraft:ambient.cave".into());
+        table.record_sound(81, "minecraft:entity.wolf.howl".into());
+        table.record_sound(82, "create:steam".into());
+        table.record_block_entity_type(90, "minecraft:chest".into());
+        table.record_block_entity_type(91, "minecraft:bed".into());
+        table.record_block_entity_type(92, "create:gearbox".into());
+        table.record_potion(100, "minecraft:healing".into());
+
+        assert_eq!(table.remap_fluid(10), 2);
+        assert_eq!(table.remap_fluid(11), 11);
+        assert_eq!(table.remap_fluid(4), 4);
+
+        assert_eq!(table.remap_mob_effect(40), 18);
+        assert_eq!(table.remap_mob_effect_777_to_767(18), 40);
+        assert_eq!(table.remap_mob_effect_777_to_767(0), 0);
+
+        assert_eq!(table.remap_attribute(50), 23);
+        assert_eq!(table.remap_attribute(0), 1); // generic.armor
+        assert_eq!(table.remap_attribute(6), 8); // player.block_interaction_range
+
+        assert_eq!(table.remap_menu(60), 14);
+        assert_eq!(table.remap_particle(70), 39); // flame
+
+        assert_eq!(table.remap_sound(80), Some(7)); // ambient.cave
+        assert_eq!(table.remap_sound(81), None); // removed wolf.howl
+        assert_eq!(table.remap_sound(82), None); // modded sound -> inline
+        assert_eq!(table.remap_sound(1_555), None); // unrecorded removed wolf.howl
+        assert_eq!(
+            table.sound_resource_name(82).as_deref(),
+            Some("create:steam")
+        );
+        assert_eq!(
+            table.sound_resource_name(7).as_deref(),
+            Some("minecraft:ambient.cave")
+        );
+
+        assert_eq!(table.remap_block_entity_type(90), Some(1));
+        assert_eq!(table.remap_block_entity_type(91), None); // shifted bed
+        assert_eq!(table.remap_block_entity_type(92), Some(92)); // modded passthrough
+        assert_eq!(table.remap_block_entity_type(24), None); // unrecorded bed
+        assert_eq!(table.remap_block_entity_type(39), Some(40)); // brushable_block
+
+        assert_eq!(table.remap_potion(100), 24);
     }
 
     #[test]

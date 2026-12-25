@@ -109,22 +109,22 @@ Comprehensive implementation roadmap for bridging **Minecraft 1.21.1 / NeoForge 
 ## Phase 4 — Secondary Gameplay & Modded Registry Completeness
 
 ### Gameplay Systems
-- [ ] **[P1] Status effects & attributes**: `UPDATE_MOB_EFFECT` (`0x76 → 0x86`, S2C), `REMOVE_MOB_EFFECT` (`0x43 → 0x4F`, S2C), `UPDATE_ATTRIBUTES` (`0x75 → 0x85`, S2C) — remap `mob_effect` and `attribute` numeric IDs.
-- [ ] **[P1] Mounts & vehicles**: `SET_PASSENGERS` (`0x61 → 0x6F`, S2C), `MOVE_VEHICLE` (`0x31 → 0x3A` S2C / `0x1E ← 0x22` C2S), `PADDLE_BOAT` (`0x22 ← 0x27`, C2S), `MOUNT_SCREEN_OPEN` (`0x23 → 0x2A`, S2C — widen `window_id: u8 → VarInt` & verify `slotCount` vs `columns`).
-- [ ] **[P1] Villager trading**: `MERCHANT_OFFERS` (`0x2D → 0x35`, S2C — widen `window_id` + translate `ItemCost`/`ItemStack`) & `SELECT_TRADE` (`0x2E ← 0x35`, C2S).
-- [ ] **[P1] Crafting / Anvil / Enchanting / Beacon / Creative / Pick-block (C2S)**: `CONTAINER_BUTTON_CLICK` (`0x0D ← 0x11`, narrow `VarInt → i8`), `RENAME_ITEM` (`0x2B ← 0x32`), `SET_BEACON` (`0x30 ← 0x37`, remap `mob_effect`), `PLACE_RECIPE` (`0x21 ← 0x26`), `SET_CREATIVE_MODE_SLOT` (`0x32 ← 0x39`, unwrap 777 `DelimitedSlot` → 767 `Slot`), `PICK_ITEM_FROM_BLOCK`/`ENTITY`.
-- [ ] **[P1] Signs & books**: `SIGN_UPDATE` (`0x35 ← 0x39`, C2S), `EDIT_BOOK` (`0x11 ← 0x15`, C2S), `OPEN_BOOK` (`0x32 → 0x3B`, S2C).
-- [ ] **[P1] Commands, recipes, cooldowns & combat kill**: `COMMANDS` (`0x11 → 0x10`, S2C), `COMMAND_SUGGESTIONS` (`0x10 → 0x0F`, S2C), `COOLDOWN` (`0x17 → 0x16`, S2C: `item_id: VarInt` → `cooldown_group: Ident`), `PLAYER_COMBAT_KILL` (`0x3C → 0x45`, S2C), `RECIPE_BOOK_*` (`0x41 → 0x4B..0x4D`, S2C).
+- [x] **[P1] Status effects & attributes**: `UPDATE_MOB_EFFECT` (`0x76 → 0x86`, S2C), `REMOVE_MOB_EFFECT` (`0x43 → 0x4F`, S2C), `UPDATE_ATTRIBUTES` (`0x75 → 0x85`, S2C) — remap `mob_effect` and `attribute` numeric IDs.
+- [x] **[P1] Mounts & vehicles**: `SET_PASSENGERS` (`0x61 → 0x6F`, S2C), `MOVE_VEHICLE` (`0x31 → 0x3A` S2C / `0x1E ← 0x22` C2S), `PADDLE_BOAT` (`0x22 ← 0x27`, C2S), `MOUNT_SCREEN_OPEN` (`0x23 → 0x2A`, S2C — widen `window_id: u8 → VarInt` & verify `slotCount` vs `columns`).
+- [x] **[P1] Villager trading**: `MERCHANT_OFFERS` (`0x2D → 0x35`, S2C — widen `window_id` + translate `ItemCost`/`ItemStack`) & `SELECT_TRADE` (`0x2E ← 0x35`, C2S).
+- [x] **[P1] Crafting / Anvil / Enchanting / Beacon / Creative / Pick-block (C2S)**: `CONTAINER_BUTTON_CLICK` (`0x0D ← 0x11`, narrow `VarInt → i8`), `RENAME_ITEM` (`0x2B ← 0x32`), `SET_BEACON` (`0x30 ← 0x37`, remap `mob_effect`), `PLACE_RECIPE` (`0x21 ← 0x26`), `SET_CREATIVE_MODE_SLOT` (`0x32 ← 0x39`, unwrap 777 `DelimitedSlot` → 767 `Slot`), `PICK_ITEM_FROM_BLOCK`/`ENTITY`.
+- [x] **[P1] Signs & books**: `SIGN_UPDATE` (`0x35 ← 0x39`, C2S), `EDIT_BOOK` (`0x11 ← 0x15`, C2S), `OPEN_BOOK` (`0x32 → 0x3B`, S2C).
+- [x] **[P1] Commands, recipes, cooldowns & combat kill**: `COMMANDS` (`0x11 → 0x10`, S2C), `COMMAND_SUGGESTIONS` (`0x10 → 0x0F`, S2C), `COOLDOWN` (`0x17 → 0x16`, S2C: `item_id: VarInt` → `cooldown_group: Ident`), `PLAYER_COMBAT_KILL` (`0x3C → 0x45`, S2C), `RECIPE_BOOK_*` (`0x41 → 0x4B..0x4D`, S2C).
 
 ### Registry Remapping & NeoForge Play Payloads
-- [ ] **[P3] Fix `remap_item` & `remap_entity` name-based lookup** — `src/remap.rs:100-108, 123-131`
+- [x] **[P3] Fix `remap_item` & `remap_entity` name-based lookup** — `src/remap.rs:100-108, 123-131`
   - When `neoforge:frozen_registry` is populated, look up vanilla items/entities by `res_id` name instead of raw 767 numeric ID so shifted vanilla IDs don't map to the wrong 26.3 entry.
   - Log `parse_frozen_registry_snapshot` errors instead of `let _ = ...` (`src/neoforge.rs:230-235`).
-- [ ] **[P3] Populate `block_state_ids` for modded block states** — `src/remap.rs:57-60, 79-96`, `src/neoforge.rs:470`
+- [x] **[P3] Populate `block_state_ids` for modded block states** — `src/remap.rs:57-60, 79-96`, `src/neoforge.rs:470`
   - `block_registry_ids` is stored but never read, and `record_block_state` is `#[allow(dead_code)]`, causing all modded block states `>26683` to fall through as `"unknown:block_state_{id}"` and bypass namespace-specific addon mappers.
-- [ ] **[P3] Remap numeric IDs in `UPDATE_TAGS`** (`0x0D → 0x0E` Config S2C; `0x78 → 0x88` Play S2C) — `src/translate/configuration.rs:343-346`, `src/translate/play.rs:702`
+- [x] **[P3] Remap numeric IDs in `UPDATE_TAGS`** (`0x0D → 0x0E` Config S2C; `0x78 → 0x88` Play S2C) — `src/translate/configuration.rs:343-346`, `src/translate/play.rs:702`
   - Remap `block`, `item`, `entity_type`, and `fluid` tag entry IDs `767 → 777` instead of raw passthrough.
-- [ ] **[P3] Harden `neoforge:split` & handle advertised NeoForge Play payloads** — `src/neoforge.rs:61-67, 273-321`, `src/translate/play.rs:460-506`
+- [x] **[P3] Harden `neoforge:split` & handle advertised NeoForge Play payloads** — `src/neoforge.rs:61-67, 273-321`, `src/translate/play.rs:460-506`
   - Enforce the 8 MiB `max_size` check on final fragments (`marker == 2`, `neoforge.rs:308-317`).
   - Bridge or safely handle `neoforge:advanced_open_screen`, `neoforge:advanced_add_entity`, `neoforge:advanced_container_set_data`, and `neoforge:sync_attachments` (currently advertised in `neoforge:register` then silently dropped).
 

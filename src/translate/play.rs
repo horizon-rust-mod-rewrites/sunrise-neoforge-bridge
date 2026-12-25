@@ -7,8 +7,8 @@ use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
 use crate::translate::{
-    block_entities, containers, entity_data, players, ConnectionTranslator, DimensionInfo,
-    ProtocolState, TranslationActions,
+    block_entities, containers, entity_data, gameplay, players, tags, ConnectionTranslator,
+    DimensionInfo, ProtocolState, TranslationActions,
 };
 use crate::wire::{
     read_nbt_heightmaps, read_nbt_value, write_nbt_text, write_nbt_value, Reader, WireError,
@@ -79,6 +79,7 @@ pub mod s2c_767 {
     pub const TAB_LIST: i32 = 0x6D;
     pub const TAKE_ITEM_ENTITY: i32 = 0x6F;
     pub const TELEPORT_ENTITY: i32 = 0x70;
+    pub const UPDATE_TAGS: i32 = 0x78;
 }
 
 /// Sunrise 26.3 (protocol 777) Clientbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
@@ -145,6 +146,7 @@ pub mod s2c_777 {
     pub const TAB_LIST: i32 = 125;
     pub const TAKE_ITEM_ENTITY: i32 = 127;
     pub const TELEPORT_ENTITY: i32 = 128;
+    pub const UPDATE_TAGS: i32 = 137;
 }
 
 /// Sunrise 26.3 (protocol 777) Serverbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
@@ -443,6 +445,90 @@ pub fn translate_c2s(
             c2s_767::USE_ITEM,
             payload.to_vec(),
         )),
+        gameplay::ids_777::serverbound::MOVE_VEHICLE => {
+            let out = gameplay::translate_move_vehicle_c2s_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::MOVE_VEHICLE,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::PADDLE_BOAT => {
+            let out = gameplay::translate_paddle_boat_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::PADDLE_BOAT,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::SELECT_TRADE => {
+            let out = gameplay::translate_select_trade_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::SELECT_TRADE,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::CONTAINER_BUTTON_CLICK => {
+            let out = gameplay::translate_container_button_click_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::CONTAINER_BUTTON_CLICK,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::RENAME_ITEM => {
+            let out = gameplay::translate_rename_item_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::RENAME_ITEM,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::SET_BEACON => {
+            let out = gameplay::translate_set_beacon_777_to_767(payload, &ctx.remap)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::SET_BEACON,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::PLACE_RECIPE => {
+            match gameplay::translate_place_recipe_777_to_767(payload, &ctx.recipe_book)? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    gameplay::ids_767::serverbound::PLACE_RECIPE,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT => {
+            // `translate_delimited_slot_777_to_767` only performs vanilla reverse mapping, so a
+            // default BridgeRegistry avoids widening `translate_c2s`'s signature.
+            let empty_registry = BridgeRegistry::new();
+            let out = gameplay::translate_set_creative_mode_slot_777_to_767(
+                payload,
+                &ctx.remap,
+                &empty_registry,
+            )?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::SET_CREATIVE_MODE_SLOT,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK
+        | gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY => {
+            let _ = gameplay::translate_pick_item_unsupported();
+            Ok(TranslationActions::drop_packet())
+        }
+        gameplay::ids_777::serverbound::SIGN_UPDATE => {
+            let out = gameplay::translate_sign_update_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::SIGN_UPDATE,
+                out,
+            ))
+        }
+        gameplay::ids_777::serverbound::EDIT_BOOK => {
+            let out = gameplay::translate_edit_book_777_to_767(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_767::serverbound::EDIT_BOOK,
+                out,
+            ))
+        }
         c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_LOADED => Ok(TranslationActions::drop_packet()),
         _ => Ok(TranslationActions::drop_packet()),
     }
@@ -675,13 +761,23 @@ pub fn translate_s2c(
                 };
             }
 
-            if channel == "minecraft:brand" {
-                Ok(TranslationActions::forward_one(
+            match channel.as_str() {
+                "minecraft:brand" => Ok(TranslationActions::forward_one(
                     s2c_777::CUSTOM_PAYLOAD,
                     payload.to_vec(),
-                ))
-            } else {
-                Ok(TranslationActions::drop_packet())
+                )),
+                "neoforge:advanced_open_screen" => {
+                    handle_neoforge_advanced_open_screen(data, &ctx.remap)
+                }
+                "neoforge:advanced_container_set_data" => {
+                    handle_neoforge_advanced_container_set_data(data)
+                }
+                "neoforge:advanced_add_entity" => {
+                    let _ = decode_neoforge_advanced_add_entity(data);
+                    Ok(TranslationActions::drop_packet())
+                }
+                "neoforge:sync_attachments" => Ok(TranslationActions::drop_packet()),
+                _ => Ok(TranslationActions::drop_packet()),
             }
         }
         s2c_767::PLAYER_POSITION => {
@@ -889,7 +985,7 @@ pub fn translate_s2c(
             }
         }
         s2c_767::BLOCK_EVENT => {
-            let out = translate_block_event_767_to_777(payload)?;
+            let out = translate_block_event_767_to_777(payload, &ctx.remap, registry)?;
             Ok(TranslationActions::forward_one(s2c_777::BLOCK_EVENT, out))
         }
         s2c_767::LEVEL_EVENT => {
@@ -996,6 +1092,113 @@ pub fn translate_s2c(
             s2c_777::TAKE_ITEM_ENTITY,
             payload.to_vec(),
         )),
+        s2c_767::UPDATE_TAGS => {
+            let out = tags::translate_update_tags_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(s2c_777::UPDATE_TAGS, out))
+        }
+        gameplay::ids_767::clientbound::UPDATE_MOB_EFFECT => {
+            let out = gameplay::translate_update_mob_effect_767_to_777(payload, &ctx.remap)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::UPDATE_MOB_EFFECT,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::REMOVE_MOB_EFFECT => {
+            let out = gameplay::translate_remove_mob_effect_767_to_777(payload, &ctx.remap)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::REMOVE_MOB_EFFECT,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::UPDATE_ATTRIBUTES => {
+            let out = gameplay::translate_update_attributes_767_to_777(payload, &ctx.remap)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::UPDATE_ATTRIBUTES,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::SET_PASSENGERS => {
+            let (out, vehicle_id, passengers) =
+                gameplay::translate_set_passengers_767_to_777(payload)?;
+            if passengers.contains(&ctx.player_entity_id) {
+                ctx.in_vehicle = true;
+                ctx.vehicle_entity_id = Some(vehicle_id);
+            } else if ctx.vehicle_entity_id == Some(vehicle_id) {
+                ctx.in_vehicle = false;
+                ctx.vehicle_entity_id = None;
+            }
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::SET_PASSENGERS,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::MOVE_VEHICLE => {
+            let out = gameplay::translate_move_vehicle_s2c_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::MOVE_VEHICLE,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::HORSE_SCREEN_OPEN => {
+            let out = gameplay::translate_mount_screen_open_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::MOUNT_SCREEN_OPEN,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::MERCHANT_OFFERS => {
+            let out = gameplay::translate_merchant_offers_767_to_777(
+                payload,
+                &ctx.remap,
+                registry,
+            )?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::MERCHANT_OFFERS,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::OPEN_BOOK => {
+            let out = gameplay::translate_open_book_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::OPEN_BOOK,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::COMMANDS => {
+            let out = gameplay::translate_commands_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::COMMANDS,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::COMMAND_SUGGESTIONS => {
+            let out = gameplay::translate_command_suggestions_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::COMMAND_SUGGESTIONS,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::COOLDOWN => {
+            let out = gameplay::translate_cooldown_767_to_777(payload, &ctx.remap)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::COOLDOWN,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::PLAYER_COMBAT_KILL => {
+            let out = gameplay::translate_player_combat_kill_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                gameplay::ids_777::clientbound::PLAYER_COMBAT_KILL,
+                out,
+            ))
+        }
+        gameplay::ids_767::clientbound::RECIPE => {
+            let packets = gameplay::translate_recipe_book_767_to_777(payload, &mut ctx.recipe_book)?;
+            Ok(TranslationActions {
+                forward: packets,
+                ..TranslationActions::default()
+            })
+        }
         _ => Ok(TranslationActions::drop_packet()),
     }
 }
@@ -1010,6 +1213,70 @@ fn encode_c2s_play_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<u8>
             (c2s_767::CUSTOM_PAYLOAD, w.data)
         })
         .collect()
+}
+
+/// Bridge `neoforge:advanced_open_screen` (`window_id: VarInt, menu: VarInt, title: Component,
+/// extra: ByteArray`) to Sunrise `OPEN_SCREEN` when `menu` resolves to a vanilla menu (`0..=24`);
+/// log and drop non-vanilla or malformed payloads safely.
+fn handle_neoforge_advanced_open_screen(
+    data: &[u8],
+    remap: &RemapTable,
+) -> WireResult<TranslationActions> {
+    let mut r = Reader::new(data);
+    let parsed = (|| -> WireResult<(i32, i32, Vec<u8>)> {
+        let window_id = r.varint()?;
+        let menu_767 = r.varint()?;
+        let mut title_out = Writer::new();
+        crate::translate::text::translate_text_component_767_to_777(&mut r, &mut title_out)?;
+        let _extra = r.byte_array(8 * 1024 * 1024)?;
+        Ok((window_id, menu_767, title_out.data))
+    })();
+    let (window_id, menu_767, title_bytes) = match parsed {
+        Ok(fields) => fields,
+        Err(err) => {
+            eprintln!("[nf-bridge] dropping malformed neoforge:advanced_open_screen: {err:?}");
+            return Ok(TranslationActions::drop_packet());
+        }
+    };
+    let mapped_menu = remap.remap_menu(menu_767);
+    if (0..=24).contains(&mapped_menu) {
+        let mut w = Writer::with_capacity(title_bytes.len() + 10);
+        w.varint(window_id);
+        w.varint(mapped_menu);
+        w.bytes(&title_bytes);
+        Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, w.data))
+    } else {
+        eprintln!(
+            "[nf-bridge] dropping neoforge:advanced_open_screen for non-vanilla menu id {menu_767}"
+        );
+        Ok(TranslationActions::drop_packet())
+    }
+}
+
+/// Bridge `neoforge:advanced_container_set_data` (`container_id: u8, data_id: i16, value: VarInt`)
+/// to Sunrise `CONTAINER_SET_DATA`, clamping the `i32` value into `i16`.
+fn handle_neoforge_advanced_container_set_data(data: &[u8]) -> WireResult<TranslationActions> {
+    let mut r = Reader::new(data);
+    let container_id = r.u8()?;
+    let data_id = r.i16()?;
+    let value = r.varint()?;
+    let clamped = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let mut w = Writer::with_capacity(9);
+    w.varint(i32::from(container_id));
+    w.i16(data_id);
+    w.i16(clamped);
+    Ok(TranslationActions::forward_one(
+        s2c_777::CONTAINER_SET_DATA,
+        w.data,
+    ))
+}
+
+/// Validate and consume `neoforge:advanced_add_entity` (`entity_id: VarInt, data: ByteArray`).
+fn decode_neoforge_advanced_add_entity(data: &[u8]) -> WireResult<(i32, Vec<u8>)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint()?;
+    let extra = r.byte_array(8 * 1024 * 1024)?;
+    Ok((entity_id, extra))
 }
 
 fn lookup_dimension_info(
@@ -1424,16 +1691,20 @@ pub fn translate_section_blocks_update_767_to_777(
     Ok(w.data)
 }
 
-/// Translate `BlockEvent` (`767` `0x08` -> `777` `7`), remapping `block_id`.
-fn translate_block_event_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+/// Translate `BlockEvent` (`767` `0x08` -> `777` `7`), remapping `block_id` through
+/// [`RemapTable::remap_block_registry`] so both vanilla and modded blocks resolve.
+fn translate_block_event_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
     let pos = r.i64()?;
     let action_id = r.u8()?;
     let action_param = r.u8()?;
     let block_id = r.varint()?;
     let mapped_block = if block_id >= 0 {
-        crate::vanilla_registries::map_vanilla_block_767_to_777(block_id as u32)
-            .unwrap_or(block_id as u32) as i32
+        remap.remap_block_registry(block_id as u32, registry) as i32
     } else {
         block_id
     };
@@ -3313,5 +3584,522 @@ mod tests {
             NbtValue::Compound(BTreeMap::new())
         );
         assert_eq!(sr.remaining(), 0);
+    }
+
+    #[test]
+    fn phase4_set_passengers_tracks_vehicle_state_and_unrelated_vehicles() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.player_entity_id = 42;
+
+        // Mount player 42 onto vehicle 100.
+        let mut mount = Writer::new();
+        mount.varint(100);
+        mount.varint(2);
+        mount.varint(7);
+        mount.varint(42);
+        let mount_act = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::SET_PASSENGERS,
+            &mount.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            mount_act.forward,
+            vec![(
+                gameplay::ids_777::clientbound::SET_PASSENGERS,
+                mount.data.clone()
+            )]
+        );
+        assert!(ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, Some(100));
+
+        // Unrelated vehicle 200 updates passengers -> local player remains mounted on 100.
+        let mut other = Writer::new();
+        other.varint(200);
+        other.varint(0);
+        let _ = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::SET_PASSENGERS,
+            &other.data,
+            &reg,
+        )
+        .unwrap();
+        assert!(ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, Some(100));
+
+        // Vehicle 100 removes player 42 -> dismounts cleanly.
+        let mut dismount = Writer::new();
+        dismount.varint(100);
+        dismount.varint(1);
+        dismount.varint(7);
+        let _ = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::SET_PASSENGERS,
+            &dismount.data,
+            &reg,
+        )
+        .unwrap();
+        assert!(!ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, None);
+
+        // Re-mount then verify reset_dimension_state clears both fields.
+        let _ = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::SET_PASSENGERS,
+            &mount.data,
+            &reg,
+        )
+        .unwrap();
+        assert!(ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, Some(100));
+        ctx.reset_dimension_state();
+        assert!(!ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, None);
+    }
+
+    #[test]
+    fn phase4_recipe_init_remove_and_place_recipe_round_trip() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // INIT (state 0) registers "minecraft:oak_planks" and "minecraft:stick".
+        let mut init = Writer::new();
+        init.varint(0);
+        for _ in 0..8 {
+            init.bool(false);
+        }
+        init.varint(1);
+        init.string("minecraft:oak_planks");
+        init.varint(1);
+        init.string("minecraft:stick");
+
+        let init_act = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::RECIPE,
+            &init.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(init_act.forward.len(), 2);
+        assert_eq!(
+            init_act.forward[0].0,
+            gameplay::ids_777::clientbound::RECIPE_BOOK_SETTINGS
+        );
+        assert_eq!(
+            init_act.forward[1],
+            (
+                gameplay::ids_777::clientbound::RECIPE_BOOK_ADD,
+                vec![0x00, 0x01]
+            )
+        );
+        assert_eq!(ctx.recipe_book.lookup(1), Some("minecraft:oak_planks"));
+        assert_eq!(ctx.recipe_book.lookup(2), Some("minecraft:stick"));
+
+        // PLACE_RECIPE for display_id 1 emits 767 PLACE_RECIPE ("minecraft:oak_planks").
+        let mut place = Writer::new();
+        place.varint(0);
+        place.varint(1);
+        place.bool(true);
+        let place_act = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::PLACE_RECIPE,
+            &place.data,
+        )
+        .unwrap();
+        assert_eq!(place_act.forward.len(), 1);
+        assert_eq!(
+            place_act.forward[0].0,
+            gameplay::ids_767::serverbound::PLACE_RECIPE
+        );
+        let mut pr = Reader::new(&place_act.forward[0].1);
+        assert_eq!(pr.i8().unwrap(), 0);
+        assert_eq!(pr.string(256).unwrap(), "minecraft:oak_planks");
+        assert!(pr.bool().unwrap());
+        assert_eq!(pr.remaining(), 0);
+
+        // REMOVE (state 2) removes "minecraft:oak_planks" and emits RECIPE_BOOK_REMOVE([1]).
+        let mut rem = Writer::new();
+        rem.varint(2);
+        for _ in 0..8 {
+            rem.bool(false);
+        }
+        rem.varint(1);
+        rem.string("minecraft:oak_planks");
+        let rem_act = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::RECIPE,
+            &rem.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(rem_act.forward.len(), 2);
+        assert_eq!(
+            rem_act.forward[0].0,
+            gameplay::ids_777::clientbound::RECIPE_BOOK_SETTINGS
+        );
+        assert_eq!(
+            rem_act.forward[1].0,
+            gameplay::ids_777::clientbound::RECIPE_BOOK_REMOVE
+        );
+        let mut rr = Reader::new(&rem_act.forward[1].1);
+        assert_eq!(rr.varint().unwrap(), 1);
+        assert_eq!(rr.varint().unwrap(), 1);
+        assert_eq!(rr.remaining(), 0);
+
+        // Removed recipe display_id is now dropped cleanly by PLACE_RECIPE.
+        let dropped = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::PLACE_RECIPE,
+            &place.data,
+        )
+        .unwrap();
+        assert!(dropped.forward.is_empty());
+
+        // Dimension reset clears remaining recipe_book entries.
+        ctx.reset_dimension_state();
+        assert!(ctx.recipe_book.is_empty());
+    }
+
+    #[test]
+    fn phase4_update_tags_routes_in_play_and_remaps_ids() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        let mut w = Writer::new();
+        w.varint(1);
+        w.string("minecraft:block");
+        w.varint(1);
+        w.string("minecraft:mineable/pickaxe");
+        w.varint(1);
+        w.varint(147); // maps to 200 in 777
+
+        let act = translate_s2c(&mut ctx, s2c_767::UPDATE_TAGS, &w.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, s2c_777::UPDATE_TAGS);
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(256).unwrap(), "minecraft:block");
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(256).unwrap(), "minecraft:mineable/pickaxe");
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 200);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn phase4_neoforge_play_payloads_and_addon_override() {
+        use crate::api::{ChannelFlow, ChannelSpec};
+        use std::sync::Arc;
+
+        let make_payload = |channel: &str, body: &[u8]| {
+            let mut w = Writer::new();
+            w.string(channel);
+            w.bytes(body);
+            w.data
+        };
+
+        let mut reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_menu(30, "minecraft:furnace".into());
+        ctx.remap.record_menu(31, "mymod:crusher".into());
+
+        // 1. neoforge:advanced_open_screen with canonical vanilla menu (12 -> 12) emits OPEN_SCREEN.
+        let mut aos_vanilla = Writer::new();
+        aos_vanilla.varint(4);
+        aos_vanilla.varint(12);
+        write_nbt_text(&mut aos_vanilla, "Crafting");
+        aos_vanilla.byte_array(&[1, 2, 3]);
+        let aos_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:advanced_open_screen", &aos_vanilla.data),
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(aos_act.forward.len(), 1);
+        assert_eq!(aos_act.forward[0].0, s2c_777::OPEN_SCREEN);
+        let mut ar = Reader::new(&aos_act.forward[0].1);
+        assert_eq!(ar.varint().unwrap(), 4);
+        assert_eq!(ar.varint().unwrap(), 12);
+        assert_eq!(read_nbt_value(&mut ar).unwrap().to_plain_text(), "Crafting");
+        assert_eq!(ar.remaining(), 0);
+
+        // 1b. Shifted vanilla menu (30 -> minecraft:furnace -> 14) also emits OPEN_SCREEN.
+        let mut aos_shifted = Writer::new();
+        aos_shifted.varint(5);
+        aos_shifted.varint(30);
+        write_nbt_text(&mut aos_shifted, "Furnace");
+        aos_shifted.byte_array(&[]);
+        let shifted_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:advanced_open_screen", &aos_shifted.data),
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(shifted_act.forward[0].0, s2c_777::OPEN_SCREEN);
+        let mut sr = Reader::new(&shifted_act.forward[0].1);
+        assert_eq!(sr.varint().unwrap(), 5);
+        assert_eq!(sr.varint().unwrap(), 14);
+
+        // 1c. Modded menu (31 -> mymod:crusher) is safely dropped.
+        let mut aos_modded = Writer::new();
+        aos_modded.varint(6);
+        aos_modded.varint(31);
+        write_nbt_text(&mut aos_modded, "Crusher");
+        aos_modded.byte_array(&[0xAA]);
+        let modded_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:advanced_open_screen", &aos_modded.data),
+            &reg,
+        )
+        .unwrap();
+        assert!(modded_act.forward.is_empty());
+
+        // 1d. Malformed neoforge:advanced_open_screen is safely dropped without error.
+        let bad_aos = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:advanced_open_screen", &[0x01]),
+            &reg,
+        )
+        .unwrap();
+        assert!(bad_aos.forward.is_empty());
+
+        // 2. neoforge:advanced_container_set_data clamps > i16::MAX and < i16::MIN.
+        for (input_val, expected_i16) in [
+            (1234, 1234i16),
+            (i32::from(i16::MAX) + 500, i16::MAX),
+            (i32::from(i16::MIN) - 500, i16::MIN),
+        ] {
+            let mut acd = Writer::new();
+            acd.u8(9);
+            acd.i16(2);
+            acd.varint(input_val);
+            let act = translate_s2c(
+                &mut ctx,
+                s2c_767::CUSTOM_PAYLOAD,
+                &make_payload("neoforge:advanced_container_set_data", &acd.data),
+                &reg,
+            )
+            .unwrap();
+            assert_eq!(act.forward.len(), 1);
+            assert_eq!(act.forward[0].0, s2c_777::CONTAINER_SET_DATA);
+            let mut cr = Reader::new(&act.forward[0].1);
+            assert_eq!(cr.varint().unwrap(), 9);
+            assert_eq!(cr.i16().unwrap(), 2);
+            assert_eq!(cr.i16().unwrap(), expected_i16);
+            assert_eq!(cr.remaining(), 0);
+        }
+
+        // 3. neoforge:advanced_add_entity is safely consumed.
+        let mut aae = Writer::new();
+        aae.varint(88);
+        aae.byte_array(&[9, 8, 7]);
+        let aae_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:advanced_add_entity", &aae.data),
+            &reg,
+        )
+        .unwrap();
+        assert!(aae_act.forward.is_empty());
+
+        // 4. neoforge:sync_attachments is safely consumed.
+        let sync_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:sync_attachments", &[1, 2, 3, 4]),
+            &reg,
+        )
+        .unwrap();
+        assert!(sync_act.forward.is_empty());
+
+        // 5. Addon register_play_channel overrides built-in NeoForge payload handling.
+        reg.register_play_channel(
+            ChannelSpec::new("neoforge:sync_attachments", "1", ChannelFlow::Clientbound, true),
+            Arc::new(|_session, data, reply| {
+                assert_eq!(data, &[0xDE, 0xAD]);
+                reply.send("addon:ack", &[0x01]);
+                PayloadAction::Handled
+            }),
+        );
+        let override_act = translate_s2c(
+            &mut ctx,
+            s2c_767::CUSTOM_PAYLOAD,
+            &make_payload("neoforge:sync_attachments", &[0xDE, 0xAD]),
+            &reg,
+        )
+        .unwrap();
+        assert!(override_act.forward.is_empty());
+        assert_eq!(override_act.reply_to_sender.len(), 1);
+        assert_eq!(override_act.reply_to_sender[0].0, c2s_767::CUSTOM_PAYLOAD);
+        let mut or = Reader::new(&override_act.reply_to_sender[0].1);
+        assert_eq!(or.string(256).unwrap(), "addon:ack");
+        assert_eq!(or.rest(), &[0x01]);
+    }
+
+    #[test]
+    fn phase4_block_event_uses_remap_block_registry_for_modded_block() {
+        use std::sync::Arc;
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper(
+            "create".into(),
+            Arc::new(|id| (id == "create:mechanical_bearing").then_some(512)),
+        );
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap
+            .record_block_registry(1_200, "create:mechanical_bearing".into());
+
+        let mut be = Writer::new();
+        be.i64(0x2233);
+        be.u8(0);
+        be.u8(1);
+        be.varint(1_200);
+        let act = translate_s2c(&mut ctx, s2c_767::BLOCK_EVENT, &be.data, &reg).unwrap();
+        assert_eq!(act.forward[0].0, s2c_777::BLOCK_EVENT);
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.i64().unwrap(), 0x2233);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 512);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn phase4_s2c_and_c2s_gameplay_routing_smoke() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_mob_effect(40, "minecraft:poison".into());
+
+        // S2C UPDATE_MOB_EFFECT (0x76 -> 135)
+        let mut eff = Writer::new();
+        eff.varint(9);
+        eff.varint(40);
+        eff.varint(1);
+        eff.varint(100);
+        eff.i8(2);
+        let eff_act = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::UPDATE_MOB_EFFECT,
+            &eff.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            eff_act.forward[0].0,
+            gameplay::ids_777::clientbound::UPDATE_MOB_EFFECT
+        );
+        let mut er = Reader::new(&eff_act.forward[0].1);
+        assert_eq!(er.varint().unwrap(), 9);
+        assert_eq!(er.varint().unwrap(), 18); // poisoned in 777
+        assert_eq!(er.varint().unwrap(), 1);
+        assert_eq!(er.varint().unwrap(), 100);
+        assert_eq!(er.i8().unwrap(), 2);
+
+        // S2C MOVE_VEHICLE (0x31 -> 58)
+        let mut mv_s2c = Writer::new();
+        mv_s2c.f64(1.0);
+        mv_s2c.f64(64.0);
+        mv_s2c.f64(-2.0);
+        mv_s2c.f32(90.0);
+        mv_s2c.f32(0.0);
+        let mv_s2c_act = translate_s2c(
+            &mut ctx,
+            gameplay::ids_767::clientbound::MOVE_VEHICLE,
+            &mv_s2c.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            mv_s2c_act.forward,
+            vec![(gameplay::ids_777::clientbound::MOVE_VEHICLE, mv_s2c.data.clone())]
+        );
+
+        // C2S MOVE_VEHICLE (34 -> 0x1E, strips trailing on_ground bool)
+        let mut mv_c2s = Writer::new();
+        mv_c2s.bytes(&mv_s2c.data);
+        mv_c2s.bool(true);
+        let mv_c2s_act = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::MOVE_VEHICLE,
+            &mv_c2s.data,
+        )
+        .unwrap();
+        assert_eq!(
+            mv_c2s_act.forward,
+            vec![(gameplay::ids_767::serverbound::MOVE_VEHICLE, mv_s2c.data)]
+        );
+
+        // C2S SIGN_UPDATE (62 -> 0x35, reorders front flag before lines)
+        let mut sign = Writer::new();
+        sign.i64(0x4455);
+        sign.string("a");
+        sign.string("b");
+        sign.string("c");
+        sign.string("d");
+        sign.varint(1); // front
+        let sign_act = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::SIGN_UPDATE,
+            &sign.data,
+        )
+        .unwrap();
+        assert_eq!(
+            sign_act.forward[0].0,
+            gameplay::ids_767::serverbound::SIGN_UPDATE
+        );
+        let mut sr = Reader::new(&sign_act.forward[0].1);
+        assert_eq!(sr.i64().unwrap(), 0x4455);
+        assert!(sr.bool().unwrap());
+        assert_eq!(sr.string(384).unwrap(), "a");
+        assert_eq!(sr.string(384).unwrap(), "b");
+        assert_eq!(sr.string(384).unwrap(), "c");
+        assert_eq!(sr.string(384).unwrap(), "d");
+        assert_eq!(sr.remaining(), 0);
+
+        // C2S PICK_ITEM_FROM_BLOCK (36) and PICK_ITEM_FROM_ENTITY (37) drop cleanly.
+        let pick_block = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
+            &[0; 9],
+        )
+        .unwrap();
+        assert!(pick_block.forward.is_empty());
+        let pick_entity = translate_c2s(
+            &mut ctx,
+            gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY,
+            &[1, 0],
+        )
+        .unwrap();
+        assert!(pick_entity.forward.is_empty());
     }
 }

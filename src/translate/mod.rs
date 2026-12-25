@@ -5,6 +5,7 @@ pub mod block_entities;
 pub mod configuration;
 pub mod containers;
 pub mod entity_data;
+pub mod gameplay;
 pub mod handshake;
 pub mod item;
 pub mod login;
@@ -12,6 +13,7 @@ pub mod particle;
 pub mod play;
 pub mod players;
 pub mod registry_data;
+pub mod tags;
 pub mod text;
 
 use crate::api::{BridgeRegistry, ChannelSpec, SessionInfo};
@@ -159,6 +161,10 @@ pub struct ConnectionTranslator {
     pub last_shift: bool,
     /// Whether the local player is currently riding a vehicle.
     pub in_vehicle: bool,
+    /// Entity ID of the vehicle currently ridden by the local player, if known.
+    pub vehicle_entity_id: Option<i32>,
+    /// Bidirectional recipe display ID tracker for `RECIPE` S2C and `PLACE_RECIPE` C2S.
+    pub recipe_book: gameplay::RecipeBookTracker,
     /// Authoritative `767` container/inventory slot cache for `HashedSlot` resolution.
     pub containers: containers::ContainerShadowCache,
     /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
@@ -194,6 +200,8 @@ impl ConnectionTranslator {
             player_entity_id: 0,
             last_shift: false,
             in_vehicle: false,
+            vehicle_entity_id: None,
+            recipe_book: gameplay::RecipeBookTracker::new(),
             containers: containers::ContainerShadowCache::new(),
             entities: std::collections::HashMap::new(),
             chat_global_index: 0,
@@ -212,6 +220,8 @@ impl ConnectionTranslator {
         self.entities.clear();
         self.containers.clear();
         self.in_vehicle = false;
+        self.vehicle_entity_id = None;
+        self.recipe_book.clear();
         self.last_shift = false;
     }
 

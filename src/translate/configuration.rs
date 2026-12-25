@@ -344,10 +344,14 @@ pub fn translate_s2c(
             s2c_777::UPDATE_ENABLED_FEATURES,
             payload.to_vec(),
         )),
-        s2c_767::UPDATE_TAGS => Ok(TranslationActions::forward_one(
-            s2c_777::UPDATE_TAGS,
-            payload.to_vec(),
-        )),
+        s2c_767::UPDATE_TAGS => {
+            let translated =
+                crate::translate::tags::translate_update_tags_767_to_777(payload, remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::UPDATE_TAGS,
+                translated,
+            ))
+        }
         s2c_767::SELECT_KNOWN_PACKS => Ok(TranslationActions::forward_one(
             s2c_777::SELECT_KNOWN_PACKS,
             payload.to_vec(),
