@@ -127,8 +127,6 @@ pub struct ConnectionTranslator {
     pub sunrise_payloads: configuration::SunrisePayloadState,
     /// Current dimension identifier (used by 777's `SetDefaultSpawnPosition` GlobalPos).
     pub current_dimension: String,
-    /// Number of vertical chunk sections in the current dimension (default 24 for Overworld -64..320).
-    pub section_count: usize,
     /// Block state global palette bit width (16 for Sunrise 26.3's 35,723+ states).
     pub block_global_bits: u8,
     /// Biome global palette bit width (6 for ~65 biomes).
@@ -154,7 +152,6 @@ impl ConnectionTranslator {
             remap: RemapTable::new(),
             sunrise_payloads: configuration::SunrisePayloadState::Idle,
             current_dimension: "minecraft:overworld".to_owned(),
-            section_count: 24,
             block_global_bits: crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
             biome_global_bits: 6,
         }

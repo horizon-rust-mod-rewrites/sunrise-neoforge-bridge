@@ -413,7 +413,6 @@ pub fn translate_s2c(
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
             let out = translate_chunk_with_light_767_to_777(
                 payload,
-                ctx.section_count,
                 ctx.block_global_bits,
                 ctx.biome_global_bits,
                 &ctx.remap,
@@ -791,7 +790,6 @@ pub fn translate_respawn_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, Stri
 /// through `remap` + `registry`.
 pub fn translate_chunk_with_light_767_to_777(
     payload: &[u8],
-    section_count: usize,
     block_global_bits: u8,
     biome_global_bits: u8,
     remap: &RemapTable,
@@ -828,7 +826,6 @@ pub fn translate_chunk_with_light_767_to_777(
     let raw_sections = r.byte_array(4 * 1024 * 1024)?;
     let translated_sections = translate_chunk_sections(
         &raw_sections,
-        section_count,
         block_global_bits,
         biome_global_bits,
         remap,
@@ -889,7 +886,6 @@ pub fn translate_light_update_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> 
 
 fn translate_chunk_sections(
     raw: &[u8],
-    section_count: usize,
     block_global_bits: u8,
     biome_global_bits: u8,
     remap: &RemapTable,
@@ -897,10 +893,8 @@ fn translate_chunk_sections(
 ) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(raw);
     let mut w = Writer::with_capacity(raw.len());
-    for _ in 0..section_count {
-        if r.remaining() == 0 {
-            break;
-        }
+    // The buffer holds the sections and nothing else, so it says how many the dimension has.
+    while r.remaining() > 0 {
         w.i16(r.i16()?); // non-empty block count
         w.i16(0); // fluids count (added in 777 / 26.3)
         translate_paletted_767_to_777(&mut r, &mut w, 4096, 4, 8, block_global_bits, Some((remap, registry)))?;
@@ -1651,7 +1645,6 @@ mod tests {
 
         let out = translate_chunk_sections(
             &sec.data,
-            1,
             crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
             7,
             &remap,
@@ -1856,5 +1849,33 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn every_section_is_translated_whatever_the_height_of_the_dimension() {
+        for height in [16i16, 24, 32] {
+            let mut sections = Writer::new();
+            for index in 0..height {
+                sections.i16(index);
+                for value in [1, 0] {
+                    // One block, then one biome, for the whole section.
+                    sections.u8(0);
+                    sections.varint(value);
+                    sections.varint(0);
+                }
+            }
+            let (remap, reg) = (RemapTable::new(), BridgeRegistry::new());
+            let out = translate_chunk_sections(&sections.data, 16, 6, &remap, &reg).unwrap();
+            let mut r = Reader::new(&out);
+            for index in 0..height {
+                assert_eq!(r.i16().unwrap(), index);
+                assert_eq!(r.i16().unwrap(), 0); // fluids
+                for _ in 0..2 {
+                    assert_eq!(r.u8().unwrap(), 0);
+                    r.varint().unwrap();
+                }
+            }
+            assert_eq!(r.remaining(), 0);
+        }
     }
 }
