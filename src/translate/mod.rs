@@ -232,6 +232,7 @@ impl ConnectionTranslator {
         &mut self,
         packet_id: i32,
         payload: &[u8],
+        registry: &BridgeRegistry,
     ) -> WireResult<TranslationActions> {
         let mut actions = match self.c2s_state {
             ProtocolState::Handshake => {
@@ -242,7 +243,16 @@ impl ConnectionTranslator {
             ProtocolState::Configuration => {
                 configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
             }
-            ProtocolState::Play => play::translate_c2s(self, packet_id, payload)?,
+            ProtocolState::Play => {
+                let mut actions = play::translate_c2s(self, packet_id, payload)?;
+                for (id, payload) in &mut actions.forward {
+                    if let Some(new) = registry.filter_serverbound_play(*id, &self.session, payload)
+                    {
+                        *payload = new;
+                    }
+                }
+                actions
+            }
         };
         if let Some(next) = actions.next_state {
             match (self.c2s_state, next) {

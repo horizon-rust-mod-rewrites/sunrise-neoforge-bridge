@@ -172,6 +172,7 @@ impl ChannelProbeContext {
 
 pub type PayloadHandler =
     Arc<dyn Fn(&SessionInfo, &[u8], &mut PayloadReply) -> PayloadAction + Send + Sync + 'static>;
+pub type PacketFilter = Arc<dyn Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static>;
 pub type BlockMapper = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync + 'static>;
 pub type ItemMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
 pub type EntityMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
@@ -192,6 +193,8 @@ pub(crate) struct RegisteredChannel {
 pub(crate) struct BridgeRegistry {
     config_channels: BTreeMap<String, RegisteredChannel>,
     play_channels: BTreeMap<String, RegisteredChannel>,
+    clientbound_filters: BTreeMap<i32, Vec<PacketFilter>>,
+    serverbound_filters: BTreeMap<i32, Vec<PacketFilter>>,
     block_mappers: BTreeMap<String, Vec<BlockMapper>>,
     item_mappers: BTreeMap<String, Vec<ItemMapper>>,
     entity_mappers: BTreeMap<String, Vec<EntityMapper>>,
@@ -217,6 +220,34 @@ impl BridgeRegistry {
     pub(crate) fn register_play_channel(&mut self, spec: ChannelSpec, handler: PayloadHandler) {
         self.play_channels
             .insert(spec.id.clone(), RegisteredChannel { spec, handler });
+    }
+
+    pub(crate) fn register_clientbound_play_filter(&mut self, id: i32, filter: PacketFilter) {
+        self.clientbound_filters.entry(id).or_default().push(filter);
+    }
+
+    pub(crate) fn register_serverbound_play_filter(&mut self, id: i32, filter: PacketFilter) {
+        self.serverbound_filters.entry(id).or_default().push(filter);
+    }
+
+    /// Run the filters for a clientbound 767 Play packet. `None` if none replaced it.
+    pub(crate) fn filter_clientbound_play(
+        &self,
+        packet_id: i32,
+        session: &SessionInfo,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        run_filters(self.clientbound_filters.get(&packet_id)?, session, payload)
+    }
+
+    /// Run the filters for a serverbound 767 Play packet. `None` if none replaced it.
+    pub(crate) fn filter_serverbound_play(
+        &self,
+        packet_id: i32,
+        session: &SessionInfo,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        run_filters(self.serverbound_filters.get(&packet_id)?, session, payload)
     }
 
     pub(crate) fn register_block_mapper(&mut self, namespace: String, mapper: BlockMapper) {
@@ -402,6 +433,22 @@ impl BridgeRegistry {
     }
 }
 
+/// Each filter sees what the one before it left.
+fn run_filters(
+    filters: &[PacketFilter],
+    session: &SessionInfo,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let mut replaced: Option<Vec<u8>> = None;
+    for filter in filters {
+        let current = replaced.as_deref().unwrap_or(payload);
+        if let Some(next) = filter(session, current) {
+            replaced = Some(next);
+        }
+    }
+    replaced
+}
+
 static REGISTRY: OnceLock<RwLock<BridgeRegistry>> = OnceLock::new();
 
 pub(crate) fn global_registry() -> &'static RwLock<BridgeRegistry> {
@@ -425,6 +472,34 @@ where
 {
     if let Ok(mut guard) = global_registry().write() {
         guard.register_play_channel(spec, Arc::new(handler));
+    }
+}
+
+/// Register a filter for one clientbound vanilla Play packet, by its 1.21.1 (767) packet ID.
+///
+/// The filter sees the 767 payload as the server sent it, before the bridge translates it, so it
+/// also sees fields that a mod on the server added. Return `Some` to replace the payload (still in
+/// the 767 format) or `None` to leave it. Filters run on the connection's network thread, in
+/// registration order, and must not register anything themselves.
+pub fn register_clientbound_play_filter<F>(packet_id: i32, filter: F)
+where
+    F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_clientbound_play_filter(packet_id, Arc::new(filter));
+    }
+}
+
+/// Register a filter for one serverbound vanilla Play packet, by its 1.21.1 (767) packet ID.
+///
+/// The filter sees the 767 payload after the bridge has translated it, just before it is sent.
+/// Otherwise it works like [`register_clientbound_play_filter`].
+pub fn register_serverbound_play_filter<F>(packet_id: i32, filter: F)
+where
+    F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_serverbound_play_filter(packet_id, Arc::new(filter));
     }
 }
 
