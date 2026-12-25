@@ -127,6 +127,10 @@ pub struct ConnectionTranslator {
     pub sunrise_payloads: configuration::SunrisePayloadState,
     /// Current dimension identifier (used by 777's `SetDefaultSpawnPosition` GlobalPos).
     pub current_dimension: String,
+    /// Entity ID of the local player, from `Login`.
+    pub player_entity_id: i32,
+    /// Whether the server was last told that the player sneaks.
+    pub sneaking: bool,
     /// Number of vertical chunk sections in the current dimension (default 24 for Overworld -64..320).
     pub section_count: usize,
     /// Block state global palette bit width (16 for Sunrise 26.3's 35,723+ states).
@@ -154,6 +158,8 @@ impl ConnectionTranslator {
             remap: RemapTable::new(),
             sunrise_payloads: configuration::SunrisePayloadState::Idle,
             current_dimension: "minecraft:overworld".to_owned(),
+            player_entity_id: 0,
+            sneaking: false,
             section_count: 24,
             block_global_bits: crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
             biome_global_bits: 6,
@@ -175,7 +181,10 @@ impl ConnectionTranslator {
             ProtocolState::Configuration => {
                 configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
             }
-            ProtocolState::Play => play::translate_c2s(packet_id, payload)?,
+            ProtocolState::Play => match play::translate_sneaking_c2s(self, packet_id, payload)? {
+                Some(actions) => actions,
+                None => play::translate_c2s(packet_id, payload)?,
+            },
         };
         if let Some(next) = actions.next_state {
             if next == ProtocolState::Configuration {

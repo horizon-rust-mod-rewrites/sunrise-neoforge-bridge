@@ -49,6 +49,25 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Read a low-precision vector (`Vec3.LP_STREAM_CODEC`), as written by [`Writer::lp_vec3`].
+    pub fn lp_vec3(&mut self) -> WireResult<[f64; 3]> {
+        let lowest = u64::from(self.u8()?);
+        if lowest == 0 {
+            return Ok([0.0; 3]);
+        }
+        let middle = u64::from(self.u8()?);
+        let packed = (u64::from(self.u32()?) << 16) | (middle << 8) | lowest;
+        let mut scale = lowest & 3;
+        if lowest & 4 != 0 {
+            scale |= u64::from(self.varint()? as u32) << 2;
+        }
+        let axis = |shift: u32| {
+            let value = ((packed >> shift) & 0x7FFF).min(32766) as f64;
+            (value * 2.0 / 32766.0 - 1.0) * scale as f64
+        };
+        Ok([axis(3), axis(18), axis(33)])
+    }
+
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }

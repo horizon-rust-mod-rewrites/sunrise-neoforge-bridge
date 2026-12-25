@@ -126,6 +126,7 @@ pub mod s2c_777 {
 /// Sunrise 26.3 (protocol 777) Serverbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
 pub mod c2s_777 {
     pub const ACCEPT_TELEPORTATION: i32 = 0;
+    pub const ATTACK: i32 = 1;
     pub const CHAT_ACK: i32 = 6;
     pub const CHAT_COMMAND: i32 = 7;
     pub const CHAT_COMMAND_SIGNED: i32 = 8;
@@ -137,6 +138,7 @@ pub mod c2s_777 {
     pub const CONFIGURATION_ACKNOWLEDGED: i32 = 16;
     pub const CONTAINER_CLOSE: i32 = 19;
     pub const CUSTOM_PAYLOAD: i32 = 22;
+    pub const INTERACT: i32 = 26;
     pub const KEEP_ALIVE: i32 = 28;
     pub const MOVE_PLAYER_POS: i32 = 30;
     pub const MOVE_PLAYER_POS_ROT: i32 = 31;
@@ -148,6 +150,7 @@ pub mod c2s_777 {
     pub const PLAYER_INPUT: i32 = 43;
     pub const PLAYER_LOADED: i32 = 44;
     pub const PONG: i32 = 45;
+    pub const PUNCH: i32 = 46;
     pub const SET_CARRIED_ITEM: i32 = 54;
     pub const USE_ITEM_ON: i32 = 66;
     pub const USE_ITEM: i32 = 67;
@@ -166,6 +169,7 @@ pub mod c2s_767 {
     pub const CONFIGURATION_ACKNOWLEDGED: i32 = 0x0C;
     pub const CONTAINER_CLOSE: i32 = 0x0F;
     pub const CUSTOM_PAYLOAD: i32 = 0x12;
+    pub const INTERACT: i32 = 0x16;
     pub const KEEP_ALIVE: i32 = 0x18;
     pub const MOVE_PLAYER_POS: i32 = 0x1A;
     pub const MOVE_PLAYER_POS_ROT: i32 = 0x1B;
@@ -176,6 +180,7 @@ pub mod c2s_767 {
     pub const PLAYER_COMMAND: i32 = 0x25;
     pub const PONG: i32 = 0x27;
     pub const SET_CARRIED_ITEM: i32 = 0x2F;
+    pub const SWING: i32 = 0x36;
     pub const USE_ITEM_ON: i32 = 0x38;
     pub const USE_ITEM: i32 = 0x39;
 }
@@ -309,9 +314,10 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             c2s_767::USE_ITEM,
             payload.to_vec(),
         )),
-        c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_INPUT | c2s_777::PLAYER_LOADED => {
-            Ok(TranslationActions::drop_packet())
-        }
+        c2s_777::INTERACT => translate_interact_777_to_767(payload),
+        // 777 swings the main hand with an empty `Punch`; 767 names the hand.
+        c2s_777::PUNCH => Ok(TranslationActions::forward_one(c2s_767::SWING, vec![0])),
+        c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_LOADED => Ok(TranslationActions::drop_packet()),
         _ => Ok(TranslationActions::drop_packet()),
     }
 }
@@ -355,6 +361,85 @@ fn translate_player_command_777_to_767(payload: &[u8]) -> WireResult<Vec<u8>> {
     w.varint(action_777 + 2);
     w.varint(data);
     Ok(w.data)
+}
+
+/// `ServerboundInteractPacket.ActionType` ordinals of 767.
+mod interact_767 {
+    pub const INTERACT: i32 = 0;
+    pub const ATTACK: i32 = 1;
+    pub const INTERACT_AT: i32 = 2;
+}
+
+/// Bit 5 of 777's `ServerboundPlayerInputPacket` flags: the sneak key.
+const INPUT_SHIFT: u8 = 1 << 5;
+
+/// Translate the packets whose 767 form depends on whether the player sneaks. `None` leaves the
+/// packet to [`translate_c2s`].
+///
+/// 777 sends the pressed keys in `PlayerInput`; 767 wants a `PlayerCommand` when the sneak key
+/// changes. 767's attack also says whether the player sneaks, and the server takes the pose from it.
+pub fn translate_sneaking_c2s(
+    ctx: &mut ConnectionTranslator,
+    packet_id: i32,
+    payload: &[u8],
+) -> WireResult<Option<TranslationActions>> {
+    match packet_id {
+        c2s_777::PLAYER_INPUT => {
+            let sneaking = Reader::new(payload).u8()? & INPUT_SHIFT != 0;
+            if sneaking == ctx.sneaking {
+                return Ok(Some(TranslationActions::drop_packet()));
+            }
+            ctx.sneaking = sneaking;
+            let mut w = Writer::with_capacity(7);
+            w.varint(ctx.player_entity_id);
+            w.varint(i32::from(!sneaking)); // 0 = PRESS_SHIFT_KEY, 1 = RELEASE_SHIFT_KEY
+            w.varint(0);
+            Ok(Some(TranslationActions::forward_one(
+                c2s_767::PLAYER_COMMAND,
+                w.data,
+            )))
+        }
+        c2s_777::ATTACK => {
+            let mut w = Writer::with_capacity(payload.len() + 2);
+            w.varint(Reader::new(payload).varint()?);
+            w.varint(interact_767::ATTACK);
+            w.bool(ctx.sneaking);
+            Ok(Some(TranslationActions::forward_one(
+                c2s_767::INTERACT,
+                w.data,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Split 777's `Interact` into the two packets 767 has for it: `INTERACT_AT` with the point on the
+/// entity (armor stands), then `INTERACT` (everything else).
+fn translate_interact_777_to_767(payload: &[u8]) -> WireResult<TranslationActions> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let hand = r.varint()?;
+    let location = r.lp_vec3()?;
+    let secondary = r.bool()?;
+
+    let mut at = Writer::with_capacity(20);
+    at.varint(entity_id);
+    at.varint(interact_767::INTERACT_AT);
+    for axis in location {
+        at.f32(axis as f32);
+    }
+    at.varint(hand);
+    at.bool(secondary);
+
+    let mut plain = Writer::with_capacity(8);
+    plain.varint(entity_id);
+    plain.varint(interact_767::INTERACT);
+    plain.varint(hand);
+    plain.bool(secondary);
+    Ok(TranslationActions {
+        forward: vec![(c2s_767::INTERACT, at.data), (c2s_767::INTERACT, plain.data)],
+        ..TranslationActions::default()
+    })
 }
 
 /// Strip the `world_border: bool` field added to `ServerboundUseItemOnPacket` after 1.21.1 (767).
@@ -403,11 +488,15 @@ pub fn translate_s2c(
         s2c_767::LOGIN => {
             let (out, dim) = translate_login_767_to_777(payload)?;
             ctx.current_dimension = dim;
+            ctx.player_entity_id = Reader::new(payload).i32()?;
+            ctx.sneaking = false;
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
         }
         s2c_767::RESPAWN => {
             let (out, dim) = translate_respawn_767_to_777(payload)?;
             ctx.current_dimension = dim;
+            // A respawn can make a new player on the server, which does not sneak yet.
+            ctx.sneaking = false;
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -1856,5 +1945,80 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    fn play_context() -> ConnectionTranslator {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.state = ProtocolState::Play;
+        ctx.player_entity_id = 300;
+        ctx
+    }
+
+    #[test]
+    fn player_input_tells_the_server_when_sneaking_changes() {
+        let mut ctx = play_context();
+        let command = |action: u8| vec![(c2s_767::PLAYER_COMMAND, vec![0xAC, 0x02, action, 0])];
+        // Forward only, then forward with sneak, the same again, then jump without sneak.
+        for (flags, expected) in [
+            (0b00_0001, Vec::new()),
+            (0b10_0001, command(0)),
+            (0b10_0001, Vec::new()),
+            (0b01_0000, command(1)),
+        ] {
+            let actions = ctx.translate_c2s(c2s_777::PLAYER_INPUT, &[flags]).unwrap();
+            assert_eq!(actions.forward, expected);
+        }
+    }
+
+    #[test]
+    fn attack_becomes_an_interact_that_says_whether_the_player_sneaks() {
+        let mut ctx = play_context();
+        let standing = ctx.translate_c2s(c2s_777::ATTACK, &[42]).unwrap();
+        assert_eq!(standing.forward, vec![(c2s_767::INTERACT, vec![42, 1, 0])]);
+        ctx.translate_c2s(c2s_777::PLAYER_INPUT, &[INPUT_SHIFT]).unwrap();
+        let sneaking = ctx.translate_c2s(c2s_777::ATTACK, &[42]).unwrap();
+        assert_eq!(sneaking.forward, vec![(c2s_767::INTERACT, vec![42, 1, 1])]);
+    }
+
+    #[test]
+    fn interact_becomes_interact_at_and_interact() {
+        let mut w = Writer::new();
+        w.varint(42);
+        w.varint(1); // off hand
+        w.lp_vec3([0.25, 1.5, -0.5]);
+        w.bool(true);
+        let actions = translate_c2s(c2s_777::INTERACT, &w.data).unwrap();
+        assert_eq!(actions.forward.len(), 2);
+        assert_eq!(actions.forward[0].0, c2s_767::INTERACT);
+        let mut r = Reader::new(&actions.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 2);
+        for expected in [0.25, 1.5, -0.5] {
+            assert!((r.f32().unwrap() - expected).abs() < 1e-3);
+        }
+        assert_eq!(r.varint().unwrap(), 1);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(actions.forward[1], (c2s_767::INTERACT, vec![42, 0, 1, 1]));
+    }
+
+    #[test]
+    fn punch_becomes_a_main_hand_swing() {
+        let actions = translate_c2s(c2s_777::PUNCH, &[]).unwrap();
+        assert_eq!(actions.forward, vec![(c2s_767::SWING, vec![0])]);
+    }
+
+    #[test]
+    fn low_precision_vectors_read_back() {
+        for v in [[0.0; 3], [0.5, -1.0, 0.25], [3.0, 2.0, -1.0], [-100.0, 7.5, 40.0]] {
+            let mut w = Writer::new();
+            w.lp_vec3(v);
+            let mut r = Reader::new(&w.data);
+            let back = r.lp_vec3().unwrap();
+            assert_eq!(r.remaining(), 0);
+            for axis in 0..3 {
+                assert!((v[axis] - back[axis]).abs() < 0.01, "{v:?} read as {back:?}");
+            }
+        }
     }
 }
