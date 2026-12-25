@@ -7,8 +7,8 @@ use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
 use crate::translate::{
-    block_entities, containers, entity_data, gameplay, players, tags, ConnectionTranslator,
-    DimensionInfo, ProtocolState, TranslationActions,
+    audio_fx, block_entities, containers, entity_data, gameplay, hud, particle, players, tags,
+    ConnectionTranslator, DimensionInfo, ProtocolState, TranslationActions,
 };
 use crate::wire::{
     read_nbt_heightmaps, read_nbt_value, write_nbt_text, write_nbt_value, Reader, WireError,
@@ -42,6 +42,7 @@ pub mod s2c_767 {
     pub const KEEP_ALIVE: i32 = 0x26;
     pub const LEVEL_CHUNK_WITH_LIGHT: i32 = 0x27;
     pub const LEVEL_EVENT: i32 = 0x28;
+    pub const LEVEL_PARTICLES: i32 = 0x29;
     pub const LIGHT_UPDATE: i32 = 0x2A;
     pub const LOGIN: i32 = 0x2B;
     pub const MOVE_ENTITY_POS: i32 = 0x2E;
@@ -109,6 +110,7 @@ pub mod s2c_777 {
     pub const KEEP_ALIVE: i32 = 45;
     pub const LEVEL_CHUNK_WITH_LIGHT: i32 = 46;
     pub const LEVEL_EVENT: i32 = 47;
+    pub const LEVEL_PARTICLES: i32 = 48;
     pub const LIGHT_UPDATE: i32 = 49;
     pub const LOGIN: i32 = 50;
     pub const MOVE_ENTITY_POS: i32 = 54;
@@ -1199,6 +1201,175 @@ pub fn translate_s2c(
                 ..TranslationActions::default()
             })
         }
+        s2c_767::LEVEL_PARTICLES => {
+            let out = particle::translate_level_particles_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::LEVEL_PARTICLES,
+                out,
+            ))
+        }
+        audio_fx::ids_767::SOUND => {
+            match audio_fx::translate_sound_767_to_777(payload, &ctx.remap)? {
+                Some(out) => Ok(TranslationActions::forward_one(audio_fx::ids_777::SOUND, out)),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        audio_fx::ids_767::SOUND_ENTITY => {
+            match audio_fx::translate_sound_entity_767_to_777(payload, &ctx.remap)? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    audio_fx::ids_777::SOUND_ENTITY,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        audio_fx::ids_767::STOP_SOUND => {
+            let out = audio_fx::translate_stop_sound_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                audio_fx::ids_777::STOP_SOUND,
+                out,
+            ))
+        }
+        audio_fx::ids_767::EXPLODE => {
+            let packets = audio_fx::translate_explode_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions {
+                forward: packets,
+                ..TranslationActions::default()
+            })
+        }
+        hud::ids_767::clientbound::ADD_EXPERIENCE_ORB => {
+            let packets = hud::translate_add_experience_orb_767_to_777(payload)?;
+            Ok(TranslationActions {
+                forward: packets,
+                ..TranslationActions::default()
+            })
+        }
+        hud::ids_767::clientbound::BOSS_EVENT => {
+            let out = hud::translate_boss_event_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::BOSS_EVENT,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::CLEAR_TITLES => {
+            let out = hud::translate_clear_titles_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::CLEAR_TITLES,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::DAMAGE_EVENT => {
+            let out = hud::translate_damage_event_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::DAMAGE_EVENT,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::INITIALIZE_BORDER => {
+            let out = hud::translate_initialize_border_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::INITIALIZE_BORDER,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::MAP_ITEM_DATA => {
+            let out = hud::translate_map_item_data_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::MAP_ITEM_DATA,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::RESET_SCORE => {
+            let out = hud::translate_reset_score_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::RESET_SCORE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_BORDER_CENTER => {
+            let out = hud::translate_set_border_center_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_BORDER_CENTER,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_BORDER_LERP_SIZE => {
+            let out = hud::translate_set_border_lerp_size_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_BORDER_LERP_SIZE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_BORDER_SIZE => {
+            let out = hud::translate_set_border_size_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_BORDER_SIZE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_BORDER_WARNING_DELAY => {
+            let out = hud::translate_set_border_warning_delay_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_BORDER_WARNING_DELAY,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_BORDER_WARNING_DISTANCE => {
+            let out = hud::translate_set_border_warning_distance_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_BORDER_WARNING_DISTANCE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_DISPLAY_OBJECTIVE => {
+            let out = hud::translate_set_display_objective_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_DISPLAY_OBJECTIVE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_OBJECTIVE => {
+            let out = hud::translate_set_objective_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_OBJECTIVE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_PLAYER_TEAM => {
+            let out = hud::translate_set_player_team_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_PLAYER_TEAM,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_SCORE => {
+            let out = hud::translate_set_score_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_SCORE,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_TITLE_TEXT => {
+            let out = hud::translate_set_title_text_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_TITLE_TEXT,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::SET_TITLES_ANIMATION => {
+            let out = hud::translate_set_titles_animation_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::SET_TITLES_ANIMATION,
+                out,
+            ))
+        }
+        hud::ids_767::clientbound::UPDATE_ADVANCEMENTS => {
+            let out = hud::translate_update_advancements_767_to_777(payload, &ctx.remap, registry)?;
+            Ok(TranslationActions::forward_one(
+                hud::ids_777::clientbound::UPDATE_ADVANCEMENTS,
+                out,
+            ))
+        }
         _ => Ok(TranslationActions::drop_packet()),
     }
 }
@@ -1521,9 +1692,20 @@ fn translate_chunk_sections(
         if r.remaining() == 0 {
             break;
         }
-        w.i16(r.i16()?); // non-empty block count
-        w.i16(0); // fluids count (added in 777 / 26.3)
-        translate_paletted_767_to_777(&mut r, &mut w, 4096, 4, 8, block_global_bits, Some((remap, registry)))?;
+        let non_empty_blocks = r.i16()?;
+        let mut block_buf = Writer::new();
+        let fluids_count = translate_paletted_767_to_777(
+            &mut r,
+            &mut block_buf,
+            4096,
+            4,
+            8,
+            block_global_bits,
+            Some((remap, registry)),
+        )?;
+        w.i16(non_empty_blocks);
+        w.i16(fluids_count);
+        w.bytes(&block_buf.data);
         translate_paletted_767_to_777(&mut r, &mut w, 64, 1, 3, biome_global_bits, None)?;
     }
     Ok(w.data)
@@ -1537,7 +1719,7 @@ fn translate_paletted_767_to_777(
     max_indirect: u8,
     global_bits: u8,
     block_remapper: Option<(&RemapTable, &BridgeRegistry)>,
-) -> WireResult<()> {
+) -> WireResult<i16> {
     let bits = r.u8()?;
     if bits == 0 {
         w.u8(0);
@@ -1552,19 +1734,40 @@ fn translate_paletted_767_to_777(
         if data_len > 0 {
             let _ = r.fixed_longs(data_len)?;
         }
-        return Ok(());
+        let fluids_count = if block_remapper.is_some()
+            && mapped >= 0
+            && crate::vanilla_registries::is_fluid_bearing_block_state_777(mapped as u32)
+        {
+            entries as i16
+        } else {
+            0
+        };
+        return Ok(fluids_count);
     }
 
     if bits <= max_indirect {
         w.u8(bits);
         let palette_len = r.count(65536)?;
         w.varint(palette_len as i32);
+        let mut palette_is_fluid = if block_remapper.is_some() {
+            Vec::with_capacity(palette_len)
+        } else {
+            Vec::new()
+        };
         for _ in 0..palette_len {
             let id = r.varint()?;
             let mapped = match block_remapper {
                 Some((remap, reg)) if id >= 0 => remap.remap_block_state(id as u32, reg) as i32,
                 _ => id,
             };
+            if block_remapper.is_some() {
+                palette_is_fluid.push(
+                    mapped >= 0
+                        && crate::vanilla_registries::is_fluid_bearing_block_state_777(
+                            mapped as u32,
+                        ),
+                );
+            }
             w.varint(mapped);
         }
 
@@ -1574,11 +1777,31 @@ fn translate_paletted_767_to_777(
         let data_len = r.count(65536)?;
         let longs = r.fixed_longs(data_len)?;
 
+        let mut fluids_count: i16 = 0;
+        if block_remapper.is_some() && palette_is_fluid.iter().any(|&f| f) {
+            let eff_bits_usize = effective_bits as usize;
+            let mask = (1u64 << eff_bits_usize) - 1;
+            for idx in 0..entries {
+                let long_idx = idx / values_per_long;
+                let bit_offset = (idx % values_per_long) * eff_bits_usize;
+                let palette_idx = ((longs.get(long_idx).copied().unwrap_or(0) as u64)
+                    >> bit_offset)
+                    & mask;
+                if palette_is_fluid
+                    .get(palette_idx as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    fluids_count += 1;
+                }
+            }
+        }
+
         // 777 omits the VarInt length prefix on paletted data arrays (length is computed from bits).
         for i in 0..expected_longs {
             w.i64(*longs.get(i).unwrap_or(&0));
         }
-        return Ok(());
+        return Ok(fluids_count);
     }
 
     // Direct (global) palette: `bits > max_indirect`.
@@ -1609,7 +1832,7 @@ fn translate_paletted_767_to_777(
         for i in 0..expected_longs {
             w.i64(*longs.get(i).unwrap_or(&0));
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // Unpack at the server's `bits`, optionally remap block state IDs, and repack at `dst_bits`.
@@ -1628,6 +1851,7 @@ fn translate_paletted_767_to_777(
         (1u64 << dst_bits_usize) - 1
     };
 
+    let mut fluids_count: i16 = 0;
     let mut out_longs = vec![0u64; expected_longs];
     for idx in 0..entries {
         let src_long_idx = idx / src_values_per_long;
@@ -1635,7 +1859,13 @@ fn translate_paletted_767_to_777(
         let raw_val = ((longs.get(src_long_idx).copied().unwrap_or(0) as u64) >> src_bit_offset)
             & src_mask;
         let mapped_val = match block_remapper {
-            Some((remap, reg)) => u64::from(remap.remap_block_state(raw_val as u32, reg)),
+            Some((remap, reg)) => {
+                let mapped = remap.remap_block_state(raw_val as u32, reg);
+                if crate::vanilla_registries::is_fluid_bearing_block_state_777(mapped) {
+                    fluids_count += 1;
+                }
+                u64::from(mapped)
+            }
             None => raw_val,
         };
         let dst_long_idx = idx / dst_values_per_long;
@@ -1646,7 +1876,7 @@ fn translate_paletted_767_to_777(
     for long in out_longs {
         w.i64(long as i64);
     }
-    Ok(())
+    Ok(fluids_count)
 }
 
 /// Translate `BlockUpdate` (`767 -> 777`), remapping modded block state IDs.
@@ -4101,5 +4331,608 @@ mod tests {
         )
         .unwrap();
         assert!(pick_entity.forward.is_empty());
+    }
+
+    #[test]
+    fn chunk_section_fluids_count_covers_air_water_indirect_and_direct_palettes() {
+        // Exact block state IDs verified against mc-reports/{1.21.1,26.3}/generated/reports/blocks.json:
+        const AIR_767: i32 = 0; // -> 0 (non-fluid)
+        const STONE_767: i32 = 1; // -> 1 (non-fluid)
+        const WATER_767: i32 = 80; // level=0 -> 89 (fluid)
+        const LAVA_767: i32 = 96; // level=0 -> 105 (fluid)
+        const OAK_SLAB_WATERLOGGED_767: i32 = 11_164; // type=bottom,waterlogged=true -> 15_179 (fluid)
+        const OAK_SLAB_DRY_767: i32 = 11_165; // type=bottom,waterlogged=false -> 15_180 (non-fluid)
+        const KELP_767: i32 = 12_760; // age=0 -> 18_419 (fluid)
+        const MODDED_767: u32 = 35_000; // -> 35_724 (non-fluid)
+
+        const STONE_777: u64 = 1;
+        const WATER_777: u64 = 89;
+        const LAVA_777: u64 = 105;
+        const OAK_SLAB_WATERLOGGED_777: i32 = 15_179;
+        const OAK_SLAB_DRY_777: i32 = 15_180;
+        const KELP_777: i32 = 18_419;
+        const MODDED_777: u64 = 35_724;
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper("create".into(), Arc::new(|_| Some(MODDED_777 as u32)));
+        let mut remap = RemapTable::new();
+        remap.record_block_state(MODDED_767, "create:brass_casing".into());
+
+        let write_single_biome = |w: &mut Writer| {
+            w.u8(0);
+            w.varint(0);
+            w.varint(0);
+        };
+
+        let mut raw = Writer::new();
+
+        // Section 1: single-valued air (0) -> fluids_count == 0
+        raw.i16(0);
+        raw.u8(0);
+        raw.varint(AIR_767);
+        raw.varint(0);
+        write_single_biome(&mut raw);
+
+        // Section 2: single-valued water (80 -> 89) -> fluids_count == 4096
+        raw.i16(4096);
+        raw.u8(0);
+        raw.varint(WATER_767);
+        raw.varint(0);
+        write_single_biome(&mut raw);
+
+        // Section 3: indirect 4-bit palette with stone, water, waterlogged slab, lava, dry slab, kelp
+        // Counts: 1000 stone + 500 water + 300 waterlogged slab + 200 lava + 1900 dry slab + 196 kelp
+        // Expected fluids_count = 500 + 300 + 200 + 196 = 1196
+        let palette = [
+            STONE_767,
+            WATER_767,
+            OAK_SLAB_WATERLOGGED_767,
+            LAVA_767,
+            OAK_SLAB_DRY_767,
+            KELP_767,
+        ];
+        raw.i16(4096);
+        raw.u8(4);
+        raw.varint(palette.len() as i32);
+        for id in palette {
+            raw.varint(id);
+        }
+        let mut indirect_longs = vec![0u64; 4096usize.div_ceil(16)];
+        for idx in 0..4096usize {
+            let p_idx: u64 = match idx {
+                0..1000 => 0,
+                1000..1500 => 1,
+                1500..1800 => 2,
+                1800..2000 => 3,
+                2000..3900 => 4,
+                _ => 5,
+            };
+            indirect_longs[idx / 16] |= p_idx << ((idx % 16) * 4);
+        }
+        raw.varint(indirect_longs.len() as i32);
+        for l in &indirect_longs {
+            raw.i64(*l as i64);
+        }
+        write_single_biome(&mut raw);
+
+        // Section 4: direct 16-bit palette mixing stone, water, lava, modded state
+        // Expected fluids_count = 1024 water + 1024 lava = 2048
+        raw.i16(4096);
+        raw.u8(16);
+        let mut direct_longs = vec![0u64; 4096usize.div_ceil(4)];
+        for idx in 0..4096usize {
+            let raw_state: u64 = match idx % 4 {
+                0 => STONE_767 as u64,
+                1 => WATER_767 as u64,
+                2 => LAVA_767 as u64,
+                _ => MODDED_767 as u64,
+            };
+            direct_longs[idx / 4] |= raw_state << ((idx % 4) * 16);
+        }
+        raw.varint(direct_longs.len() as i32);
+        for l in &direct_longs {
+            raw.i64(*l as i64);
+        }
+        write_single_biome(&mut raw);
+
+        let out = translate_chunk_sections(
+            &raw.data,
+            4,
+            crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
+            6,
+            &remap,
+            &reg,
+        )
+        .unwrap();
+
+        let mut r = Reader::new(&out);
+
+        // Verify Section 1 (single-valued air)
+        assert_eq!(r.i16().unwrap(), 0);
+        assert_eq!(r.i16().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // Verify Section 2 (single-valued water)
+        assert_eq!(r.i16().unwrap(), 4096);
+        assert_eq!(r.i16().unwrap(), 4096);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), WATER_777 as i32);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // Verify Section 3 (indirect 4-bit palette)
+        assert_eq!(r.i16().unwrap(), 4096);
+        assert_eq!(r.i16().unwrap(), 1196);
+        assert_eq!(r.u8().unwrap(), 4);
+        assert_eq!(r.varint().unwrap(), 6);
+        assert_eq!(r.varint().unwrap(), STONE_777 as i32);
+        assert_eq!(r.varint().unwrap(), WATER_777 as i32);
+        assert_eq!(r.varint().unwrap(), OAK_SLAB_WATERLOGGED_777);
+        assert_eq!(r.varint().unwrap(), LAVA_777 as i32);
+        assert_eq!(r.varint().unwrap(), OAK_SLAB_DRY_777);
+        assert_eq!(r.varint().unwrap(), KELP_777);
+        let out_indirect_longs = r.fixed_longs(indirect_longs.len()).unwrap();
+        assert_eq!(
+            out_indirect_longs
+                .iter()
+                .map(|&v| v as u64)
+                .collect::<Vec<_>>(),
+            indirect_longs
+        );
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+
+        // Verify Section 4 (direct 16-bit palette)
+        assert_eq!(r.i16().unwrap(), 4096);
+        assert_eq!(r.i16().unwrap(), 2048);
+        assert_eq!(r.u8().unwrap(), 16);
+        let out_direct_longs = r.fixed_longs(direct_longs.len()).unwrap();
+        for idx in 0..4096usize {
+            let val = ((out_direct_longs[idx / 4] as u64) >> ((idx % 4) * 16)) & 0xFFFF;
+            let expected = match idx % 4 {
+                0 => STONE_777,
+                1 => WATER_777,
+                2 => LAVA_777,
+                _ => MODDED_777,
+            };
+            assert_eq!(val, expected, "direct section mismatch at index {idx}");
+        }
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn phase5_s2c_audio_particle_and_hud_routing_smoke() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // LEVEL_PARTICLES (0x29 -> 48)
+        let mut lp = Writer::new();
+        lp.bool(true); // long_distance
+        lp.f64(1.0);
+        lp.f64(64.0);
+        lp.f64(-2.0);
+        lp.f32(0.1);
+        lp.f32(0.2);
+        lp.f32(0.3);
+        lp.f32(0.05);
+        lp.i32(4);
+        lp.varint(4); // cloud (767: 4 -> 777: 11)
+        let act = translate_s2c(&mut ctx, s2c_767::LEVEL_PARTICLES, &lp.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, s2c_777::LEVEL_PARTICLES);
+        let mut lpr = Reader::new(&act.forward[0].1);
+        assert_eq!(lpr.varint().unwrap(), 11);
+
+        // SOUND (0x68 -> 119): mapped vanilla ID emits; unknown ID drops
+        let mut snd = Writer::new();
+        snd.varint(576 + 1); // entity.generic.explode -> 703
+        snd.varint(4);
+        snd.i32(0);
+        snd.i32(512);
+        snd.i32(0);
+        snd.f32(1.0);
+        snd.f32(1.0);
+        snd.i64(7);
+        let act = translate_s2c(&mut ctx, audio_fx::ids_767::SOUND, &snd.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, audio_fx::ids_777::SOUND);
+        let mut sr = Reader::new(&act.forward[0].1);
+        assert_eq!(sr.varint().unwrap(), 703 + 1);
+
+        let mut snd_unknown = Writer::new();
+        snd_unknown.varint(9999 + 1);
+        snd_unknown.varint(0);
+        snd_unknown.i32(0);
+        snd_unknown.i32(0);
+        snd_unknown.i32(0);
+        snd_unknown.f32(1.0);
+        snd_unknown.f32(1.0);
+        snd_unknown.i64(0);
+        let act =
+            translate_s2c(&mut ctx, audio_fx::ids_767::SOUND, &snd_unknown.data, &reg).unwrap();
+        assert!(act.forward.is_empty());
+
+        // SOUND_ENTITY (0x67 -> 118): mapped emits; unknown drops
+        let mut se = Writer::new();
+        se.varint(576 + 1);
+        se.varint(5);
+        se.varint(42);
+        se.f32(1.0);
+        se.f32(1.0);
+        se.i64(9);
+        let act = translate_s2c(&mut ctx, audio_fx::ids_767::SOUND_ENTITY, &se.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, audio_fx::ids_777::SOUND_ENTITY);
+
+        let mut se_unknown = Writer::new();
+        se_unknown.varint(9999 + 1);
+        se_unknown.varint(5);
+        se_unknown.varint(42);
+        se_unknown.f32(1.0);
+        se_unknown.f32(1.0);
+        se_unknown.i64(9);
+        let act = translate_s2c(
+            &mut ctx,
+            audio_fx::ids_767::SOUND_ENTITY,
+            &se_unknown.data,
+            &reg,
+        )
+        .unwrap();
+        assert!(act.forward.is_empty());
+
+        // STOP_SOUND (0x6A -> 121)
+        let act = translate_s2c(&mut ctx, audio_fx::ids_767::STOP_SOUND, &[0x00], &reg).unwrap();
+        assert_eq!(act.forward, vec![(audio_fx::ids_777::STOP_SOUND, vec![0x00])]);
+
+        // EXPLODE (0x20 -> 36 + BLOCK_UPDATE 8)
+        let mut ex = Writer::new();
+        ex.f64(1.0);
+        ex.f64(64.0);
+        ex.f64(2.0);
+        ex.f32(4.0);
+        ex.varint(1);
+        ex.i8(1);
+        ex.i8(0);
+        ex.i8(0);
+        ex.f32(0.0);
+        ex.f32(0.0);
+        ex.f32(0.0);
+        ex.varint(1); // DESTROY
+        ex.varint(22); // explosion
+        ex.varint(21); // explosion_emitter
+        ex.varint(576 + 1);
+        let act = translate_s2c(&mut ctx, audio_fx::ids_767::EXPLODE, &ex.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 2);
+        assert_eq!(act.forward[0].0, audio_fx::ids_777::EXPLODE);
+        assert_eq!(act.forward[1].0, audio_fx::ids_777::BLOCK_UPDATE);
+
+        // ADD_EXPERIENCE_ORB (0x02 -> ADD_ENTITY 1 + SET_ENTITY_DATA 101)
+        let mut orb = Writer::new();
+        orb.varint(77);
+        orb.f64(3.0);
+        orb.f64(65.0);
+        orb.f64(4.0);
+        orb.i16(17);
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::ADD_EXPERIENCE_ORB,
+            &orb.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(act.forward.len(), 2);
+        assert_eq!(act.forward[0].0, hud::ids_777::clientbound::ADD_ENTITY);
+        assert_eq!(act.forward[1].0, hud::ids_777::clientbound::SET_ENTITY_DATA);
+
+        // BOSS_EVENT (0x0A -> 9)
+        let mut boss = Writer::new();
+        boss.uuid(0x1122);
+        boss.varint(1); // REMOVE
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::BOSS_EVENT,
+            &boss.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            act.forward,
+            vec![(hud::ids_777::clientbound::BOSS_EVENT, boss.data)]
+        );
+
+        // CLEAR_TITLES (0x0F -> 14)
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::CLEAR_TITLES,
+            &[1],
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            act.forward,
+            vec![(hud::ids_777::clientbound::CLEAR_TITLES, vec![1])]
+        );
+
+        // DAMAGE_EVENT (0x1A -> 25)
+        let mut dmg = Writer::new();
+        dmg.varint(5);
+        dmg.varint(2);
+        dmg.varint(0);
+        dmg.varint(0);
+        dmg.bool(false);
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::DAMAGE_EVENT,
+            &dmg.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            act.forward,
+            vec![(hud::ids_777::clientbound::DAMAGE_EVENT, dmg.data)]
+        );
+
+        // INITIALIZE_BORDER (0x25 -> 44) & remaining border packets
+        let mut init_b = Writer::new();
+        init_b.f64(0.0);
+        init_b.f64(0.0);
+        init_b.f64(60_000_000.0);
+        init_b.f64(60_000_000.0);
+        init_b.varlong(0);
+        init_b.varint(29_999_984);
+        init_b.varint(5);
+        init_b.varint(15);
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::INITIALIZE_BORDER,
+            &init_b.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            act.forward[0].0,
+            hud::ids_777::clientbound::INITIALIZE_BORDER
+        );
+
+        let mut bc = Writer::new();
+        bc.f64(0.0);
+        bc.f64(0.0);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_BORDER_CENTER,
+                &bc.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_BORDER_CENTER
+        );
+
+        let mut bl = Writer::new();
+        bl.f64(10.0);
+        bl.f64(20.0);
+        bl.varlong(100);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_BORDER_LERP_SIZE,
+                &bl.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_BORDER_LERP_SIZE
+        );
+
+        let mut bs = Writer::new();
+        bs.f64(50.0);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_BORDER_SIZE,
+                &bs.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_BORDER_SIZE
+        );
+
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_BORDER_WARNING_DELAY,
+                &[5],
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_BORDER_WARNING_DELAY
+        );
+
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_BORDER_WARNING_DISTANCE,
+                &[5],
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_BORDER_WARNING_DISTANCE
+        );
+
+        // MAP_ITEM_DATA (0x2C -> 52)
+        let mut map = Writer::new();
+        map.varint(1);
+        map.i8(0);
+        map.bool(false);
+        map.bool(false);
+        map.u8(0);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::MAP_ITEM_DATA,
+                &map.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::MAP_ITEM_DATA
+        );
+
+        // Scoreboards & teams
+        let mut disp = Writer::new();
+        disp.varint(1);
+        disp.string("obj");
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_DISPLAY_OBJECTIVE,
+                &disp.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_DISPLAY_OBJECTIVE
+        );
+
+        let mut obj = Writer::new();
+        obj.string("obj");
+        obj.i8(1); // REMOVE
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_OBJECTIVE,
+                &obj.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_OBJECTIVE
+        );
+
+        let mut team = Writer::new();
+        team.string("red");
+        team.i8(1); // REMOVE
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_PLAYER_TEAM,
+                &team.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_PLAYER_TEAM
+        );
+
+        let mut score = Writer::new();
+        score.string("Steve");
+        score.string("obj");
+        score.varint(10);
+        score.bool(false);
+        score.bool(false);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_SCORE,
+                &score.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_SCORE
+        );
+
+        let mut reset_score = Writer::new();
+        reset_score.string("Steve");
+        reset_score.bool(false);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::RESET_SCORE,
+                &reset_score.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::RESET_SCORE
+        );
+
+        // Titles
+        let mut title = Writer::new();
+        write_nbt_text(&mut title, "Hi");
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_TITLE_TEXT,
+                &title.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_TITLE_TEXT
+        );
+
+        let mut anim = Writer::new();
+        anim.i32(10);
+        anim.i32(40);
+        anim.i32(10);
+        assert_eq!(
+            translate_s2c(
+                &mut ctx,
+                hud::ids_767::clientbound::SET_TITLES_ANIMATION,
+                &anim.data,
+                &reg,
+            )
+            .unwrap()
+            .forward[0]
+                .0,
+            hud::ids_777::clientbound::SET_TITLES_ANIMATION
+        );
+
+        // UPDATE_ADVANCEMENTS (0x74 -> 133)
+        let mut adv = Writer::new();
+        adv.bool(true); // reset
+        adv.varint(0); // added
+        adv.varint(0); // removed
+        adv.varint(0); // progress
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::UPDATE_ADVANCEMENTS,
+            &adv.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            act.forward,
+            vec![(
+                hud::ids_777::clientbound::UPDATE_ADVANCEMENTS,
+                vec![1, 0, 0, 0, 0],
+            )]
+        );
     }
 }

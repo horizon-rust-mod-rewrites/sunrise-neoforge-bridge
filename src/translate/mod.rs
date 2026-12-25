@@ -1,12 +1,14 @@
 //! Bidirectional `767 <-> 777` protocol translator across Handshake, Status, Login,
 //! Configuration, and Play states.
 
+pub mod audio_fx;
 pub mod block_entities;
 pub mod configuration;
 pub mod containers;
 pub mod entity_data;
 pub mod gameplay;
 pub mod handshake;
+pub mod hud;
 pub mod item;
 pub mod login;
 pub mod particle;

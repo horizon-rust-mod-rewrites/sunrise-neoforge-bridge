@@ -216,7 +216,6 @@ pub fn translate_particle_options_767_to_777(
 }
 
 /// Translate `ClientboundLevelParticlesPacket` (`767` `0x29` -> `777` `0x30` / `48`).
-#[allow(dead_code)]
 pub fn translate_level_particles_767_to_777(
     payload: &[u8],
     remap: &RemapTable,

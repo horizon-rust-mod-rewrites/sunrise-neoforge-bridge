@@ -390,7 +390,6 @@ impl RemapTable {
     ///
     /// Returns `None` for modded sounds or vanilla sounds removed in `26.3` so callers can emit
     /// an inline `SoundHolder(0, name, None)` using [`Self::sound_resource_name`].
-    #[allow(dead_code)]
     pub fn remap_sound(&self, sound_id: i32) -> Option<i32> {
         if let Some(res_id) = self.sound_ids.get(&sound_id) {
             if !is_vanilla_id(res_id) {
@@ -402,7 +401,6 @@ impl RemapTable {
     }
 
     /// Resolve the resource name of a NeoForge 767 sound event ID, preferring the frozen registry.
-    #[allow(dead_code)]
     pub fn sound_resource_name(&self, sound_id: i32) -> Option<String> {
         if let Some(name) = self.sound_ids.get(&sound_id) {
             return Some(name.clone());
