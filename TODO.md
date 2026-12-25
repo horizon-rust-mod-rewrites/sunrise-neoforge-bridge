@@ -13,39 +13,39 @@ Comprehensive implementation roadmap for bridging **Minecraft 1.21.1 / NeoForge 
 ## Phase 1 — Core Wire Primitives, Quick Bug Fixes & State Machine
 
 ### Quick Bug Fixes (`src/translate/play.rs`, `src/proxy.rs`)
-- [ ] **[P0] Fix `SET_SIMULATION_DISTANCE` wrong 767 packet ID** (`0x62 → 0x71`, S2C) — `src/translate/play.rs:60, 618-621`
+- [x] **[P0] Fix `SET_SIMULATION_DISTANCE` wrong 767 packet ID** (`0x62 → 0x71`, S2C) — `src/translate/play.rs:60, 618-621`
   - Change `s2c_767::SET_SIMULATION_DISTANCE` from `0x63` to `0x62` (`0x63` is `set_title_subtitle`, which currently misroutes anonymous NBT into a `VarInt` distance packet).
   - Route `0x63` to `SET_SUBTITLE_TEXT` (`0x63 → 0x73`, with `TextComponent` translation).
-- [ ] **[P0] Fix `TELEPORT_ENTITY` signed pitch bug** (`0x70 → 0x80`, S2C) — `src/translate/play.rs:1232-1255`
+- [x] **[P0] Fix `TELEPORT_ENTITY` signed pitch bug** (`0x70 → 0x80`, S2C) — `src/translate/play.rs:1232-1255`
   - Change `r.u8()?` to `r.i8()?` for `yaw` and `pitch` at lines `1238-1239` so negative pitches (looking upward) convert to `-90°..0°` instead of `180°..360°`.
-- [ ] **[P1] Fix type-width mismatches on raw passthroughs** — `src/translate/play.rs:239-242, 626-629, 642-653, 694-697`
+- [x] **[P1] Fix type-width mismatches on raw passthroughs** — `src/translate/play.rs:239-242, 626-629, 642-653, 694-697`
   - `CONTAINER_CLOSE` (`0x12 → 0x11` S2C / `0x0F ← 0x13` C2S): convert `u8 ↔ VarInt` (breaks for `window_id >= 128`).
   - `CONTAINER_SET_DATA` (`0x14 → 0x13`, S2C): widen `window_id: u8 → VarInt` before `(property: i16, value: i16)`.
   - `SET_HELD_SLOT` (`0x53 → 0x6B`, S2C): widen `slot: i8 → VarInt`.
   - `CHANGE_DIFFICULTY` (`0x0B → 0x0A`, S2C): widen `difficulty: u8 → VarInt` before `locked: bool`.
   - `OPEN_SIGN_EDITOR` (`0x34 → 0x3D`, S2C): normalize `is_front: bool → SignSide VarInt (0 | 1)`.
-- [ ] **[P0] Harden `proxy.rs` error handling & mutex safety** — `src/proxy.rs:130-131, 177-359`
+- [x] **[P0] Harden `proxy.rs` error handling & mutex safety** — `src/proxy.rs:130-131, 177-359`
   - Stop tearing down the entire session silently on a single non-fatal packet translation error (`proxy.rs:193-201, 288-296`); log and skip recoverable packet errors or emit a Play/Config `Disconnect` packet before closing.
   - Replace `.unwrap()` on mutex locks (`proxy.rs:177-359`) with poisoned-lock recovery.
   - Review the 60s `ReadTimeout` (`proxy.rs:130-131`) so idle/paused sessions don't unexpectedly drop.
 
 ### Session & Dimension Lifecycle (`src/translate/mod.rs`, `src/translate/play.rs`, `src/neoforge.rs`)
-- [ ] **[P0] Split `ProtocolState` for `StartConfiguration` reconfiguration** (`0x69 → 0x78` S2C / `0x0C ← 0x10` C2S) — `src/translate/play.rs:234-238, 561-565`, `src/translate/mod.rs:181-188, 219-224`
+- [x] **[P0] Split `ProtocolState` for `StartConfiguration` reconfiguration** (`0x69 → 0x78` S2C / `0x0C ← 0x10` C2S) — `src/translate/play.rs:234-238, 561-565`, `src/translate/mod.rs:181-188, 219-224`
   - Split `ctx.state` into `s2c_state` and `c2s_state`: S2C transitions on `START_CONFIGURATION`, C2S transitions only on `CONFIGURATION_ACKNOWLEDGED` so in-flight C2S Play packets aren't misrouted to `configuration::translate_c2s`.
   - Reset `negotiator.split_buf` / `split_active` on reconfiguration and resolve the `sunrise:payloads` `Idle` vs `AwaitingOffer` race (`mod.rs:181-188` vs `220-222`).
-- [ ] **[P0] Dynamic `section_count` & `sea_level` on `LOGIN` / `RESPAWN`** (`0x2B → 0x32`, `0x47 → 0x54`, S2C) — `src/translate/mod.rs:130-131, 157`, `src/translate/play.rs:403-412, 751, 900-908`
+- [x] **[P0] Dynamic `section_count` & `sea_level` on `LOGIN` / `RESPAWN`** (`0x2B → 0x32`, `0x47 → 0x54`, S2C) — `src/translate/mod.rs:130-131, 157`, `src/translate/play.rs:403-412, 751, 900-908`
   - Parse `height` (and `min_y`) per `minecraft:dimension_type` entry during Configuration `REGISTRY_DATA`.
   - Update `ctx.section_count = height / 16` on `LOGIN` and `RESPAWN` (fixes silent truncation of chunks in modded dimensions with `>24` sections) and reset dimension-scoped state on `RESPAWN`.
   - Use dimension-appropriate `sea_level` (instead of hardcoded `63` at `play.rs:751`).
 
 ### Core Reusable Wire Codecs (Unblocks Phases 2–5)
-- [ ] **[P2 → Prerequisite] Implement `TextComponent` NBT rewriter (`767 → 777`)** — new module (e.g., `src/translate/text.rs`)
+- [x] **[P2 → Prerequisite] Implement `TextComponent` NBT rewriter (`767 → 777`)** — new module (e.g., `src/translate/text.rs`)
   - Recursively rewrite NBT `TextComponent` tags for Sunrise's strict `TrustedComponent` decoder (`sunrise-protocol/src/buf.rs:577-600`):
     - `clickEvent` → `click_event`: `open_url` (`value` → `url`), `run_command`/`suggest_command` (`value` → `command`), `change_page` (`value: String` → `page: i32 >= 1`), `copy_to_clipboard` (keeps `value`), drop unsupported `open_file`.
     - `hoverEvent` → `hover_event`: `show_text` (`contents` → `value`), `show_item` (flatten `contents` to `id`, `count`, `components`), `show_entity` (flatten `contents`, rename `type` → `id`, `id` → `uuid`, keep optional `name`).
     - Coerce stringified booleans (`"true"`/`"false"`) to NBT `Byte` (`0`/`1`).
   - Wire into `DISCONNECT` (Config & Play), `SYSTEM_CHAT` (`0x6C → 0x7C`), `SET_ACTION_BAR_TEXT` (`0x4C → 0x59`), `TAB_LIST` (`0x6D → 0x7D`), and all new packets below.
-- [ ] **[P0 → Prerequisite] Implement full `ItemStack` / `DataComponentPatch` codec (`767 ↔ 777`)** — new module (e.g., `src/translate/item.rs`)
+- [x] **[P0 → Prerequisite] Implement full `ItemStack` / `DataComponentPatch` codec (`767 ↔ 777`)** — new module (e.g., `src/translate/item.rs`)
   - Replace the destructive `r.take_rest()` drain in `translate_slot_767_to_777` (`src/translate/play.rs:1312-1351`) with a complete 767 component reader + 777 writer (57 IDs `0..=56` in 767 → 122 IDs `0..=121` in 777, `sunrise-world/src/component_value/component.rs:4-125`).
   - Key ID shifts (`767 → 777`): `0..=4` unchanged; `custom_name 5→6`, `item_name 6→9`, `lore 7→11`, `rarity 8→12`, `enchantments 9→13`, `can_place_on 10→14`, `can_break 11→15`, `attribute_modifiers 12→16`, `custom_model_data 13→17`, `repair_cost 16→19`, `creative_slot_lock 17→20`, `enchantment_glint_override 18→21`, `intangible_projectile 19→22`, `food 20→23`, `tool 22→28`, `stored_enchantments 23→45`, `dyed_color 24→47`, `charged_projectiles 29→51`, `bundle_contents 30→52`, `potion_contents 31→53`, `suspicious_stew_effects 32→55`, `writable_book_content 33→56`, `written_book_content 34→57`, `trim 35→58`, `entity_data 37→60`, `bucket_entity_data 38→61`, `block_entity_data 39→62`, `profile 47→72`, `note_block_sound 48→73`, `banner_patterns 49→74`, `base_color 50→75`, `pot_decorations 51→76`, `container 52→77`, `block_state 53→78`, `bees 54→79`, `lock 55→81`, `container_loot 56→82`.
   - Removed/replaced: `14` `hide_additional_tooltip` & `15` `hide_tooltip` → `18` `tooltip_display`; `21` `fire_resistant` → `27` `damage_resistant`; `25` `map_color` dropped.
@@ -64,17 +64,17 @@ Comprehensive implementation roadmap for bridging **Minecraft 1.21.1 / NeoForge 
 
 ## Phase 2 — Core Survival Loop (Inventory, Containers, Combat, Sneaking)
 
-- [ ] **[P0] Upgrade `CONTAINER_SET_CONTENT` (`0x13 → 0x12`, S2C) & `CONTAINER_SET_SLOT` (`0x15 → 0x14`, S2C)** — `src/translate/play.rs:442-455, 1263-1351`
+- [x] **[P0] Upgrade `CONTAINER_SET_CONTENT` (`0x13 → 0x12`, S2C) & `CONTAINER_SET_SLOT` (`0x15 → 0x14`, S2C)** — `src/translate/play.rs:442-455, 1263-1351`
   - Use the new `DataComponentPatch` codec so items preserve enchantments, durability, custom names, potions, and never wipe subsequent slots to air.
   - Populate a per-container shadow cache (`container_id -> Vec<Raw767Slot>` + `carried_item`) for C2S `HashedSlot` resolution.
-- [ ] **[P0] Implement `CONTAINER_CLICK` (`0x0E ← 0x12`, C2S)** — `src/translate/play.rs:315`
+- [x] **[P0] Implement `CONTAINER_CLICK` (`0x0E ← 0x12`, C2S)** — `src/translate/play.rs:315`
   - Narrow `container: VarInt → u8`.
   - Translate 777 `HashedSlot` entries in `changed_slots` and `carried_item` back to full 767 `Slot`s using the shadow cache (falling back to reverse-remapped `item_id + count` with empty patch if uncached).
-- [ ] **[P0] Implement `OPEN_SCREEN` (`0x33 → 0x3C`, S2C)** — `src/translate/play.rs:702`
+- [x] **[P0] Implement `OPEN_SCREEN` (`0x33 → 0x3C`, S2C)** — `src/translate/play.rs:702`
   - Remap `menu: VarInt` (`767 → 777` `MenuType` table) and rewrite `title` via `TextComponent`.
-- [ ] **[P0] Implement `INTERACT` (`0x16 ← 0x1A`, C2S), `ATTACK` (777-split) & `SWING` (`0x36 ← 0x3A`, C2S)** — `src/translate/play.rs:315`
+- [x] **[P0] Implement `INTERACT` (`0x16 ← 0x1A`, C2S), `ATTACK` (777-split) & `SWING` (`0x36 ← 0x3A`, C2S)** — `src/translate/play.rs:315`
   - Map 777 attack/interact packets to 767 `use_entity` (`0x16`: `entity_id, type (0/1/2), [x,y,z], [hand], sneaking`) and 777 `SWING` to 767 `arm_animation` (`0x36`: `hand: VarInt`).
-- [ ] **[P0] Implement `PLAYER_INPUT` (`0x26 ← 0x2B`, C2S) & bounds-check `PLAYER_COMMAND` (`0x25 ← 0x2A`, C2S)** — `src/translate/play.rs:312-314, 348-358`
+- [x] **[P0] Implement `PLAYER_INPUT` (`0x26 ← 0x2B`, C2S) & bounds-check `PLAYER_COMMAND` (`0x25 ← 0x2A`, C2S)** — `src/translate/play.rs:312-314, 348-358`
   - Track `last_shift` in `ConnectionTranslator`; emit 767 `PLAYER_COMMAND` `0` (`PRESS_SHIFT_KEY`) / `1` (`RELEASE_SHIFT_KEY`) whenever bit 5 (`shift`) toggles in `PLAYER_INPUT`, and emit 767 `steer_vehicle` (`0x26`) while mounted.
   - Bounds-check `action_777` (`0..=6`) in `translate_player_command_777_to_767`.
 

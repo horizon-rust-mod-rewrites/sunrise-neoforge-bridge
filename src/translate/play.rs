@@ -6,7 +6,7 @@ use crate::api::{BridgeRegistry, PayloadAction, PayloadReply};
 use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
 use crate::translate::configuration::translate_client_information_777_to_767;
-use crate::translate::{ConnectionTranslator, ProtocolState, TranslationActions};
+use crate::translate::{containers, ConnectionTranslator, DimensionInfo, ProtocolState, TranslationActions};
 use crate::wire::{read_nbt_heightmaps, read_nbt_raw, write_nbt_text, Reader, WireError, WireResult, Writer};
 
 /// MC 1.21.1 (protocol 767) Clientbound Play packet IDs.
@@ -39,6 +39,7 @@ pub mod s2c_767 {
     pub const MOVE_ENTITY_POS: i32 = 0x2E;
     pub const MOVE_ENTITY_POS_ROT: i32 = 0x2F;
     pub const MOVE_ENTITY_ROT: i32 = 0x30;
+    pub const OPEN_SCREEN: i32 = 0x33;
     pub const OPEN_SIGN_EDITOR: i32 = 0x34;
     pub const PING: i32 = 0x35;
     pub const PONG_RESPONSE: i32 = 0x36;
@@ -57,7 +58,8 @@ pub mod s2c_767 {
     pub const SET_ENTITY_MOTION: i32 = 0x5A;
     pub const SET_EXPERIENCE: i32 = 0x5C;
     pub const SET_HEALTH: i32 = 0x5D;
-    pub const SET_SIMULATION_DISTANCE: i32 = 0x63;
+    pub const SET_SIMULATION_DISTANCE: i32 = 0x62;
+    pub const SET_SUBTITLE_TEXT: i32 = 0x63;
     pub const SET_TIME: i32 = 0x64;
     pub const START_CONFIGURATION: i32 = 0x69;
     pub const SYSTEM_CHAT: i32 = 0x6C;
@@ -96,6 +98,7 @@ pub mod s2c_777 {
     pub const MOVE_ENTITY_POS: i32 = 54;
     pub const MOVE_ENTITY_POS_ROT: i32 = 55;
     pub const MOVE_ENTITY_ROT: i32 = 57;
+    pub const OPEN_SCREEN: i32 = 60;
     pub const OPEN_SIGN_EDITOR: i32 = 61;
     pub const PING: i32 = 62;
     pub const PONG_RESPONSE: i32 = 63;
@@ -115,6 +118,7 @@ pub mod s2c_777 {
     pub const SET_HEALTH: i32 = 106;
     pub const SET_HELD_SLOT: i32 = 107;
     pub const SET_SIMULATION_DISTANCE: i32 = 113;
+    pub const SET_SUBTITLE_TEXT: i32 = 114;
     pub const SET_TIME: i32 = 115;
     pub const START_CONFIGURATION: i32 = 120;
     pub const SYSTEM_CHAT: i32 = 124;
@@ -126,6 +130,7 @@ pub mod s2c_777 {
 /// Sunrise 26.3 (protocol 777) Serverbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
 pub mod c2s_777 {
     pub const ACCEPT_TELEPORTATION: i32 = 0;
+    pub const ATTACK: i32 = 1;
     pub const CHAT_ACK: i32 = 6;
     pub const CHAT_COMMAND: i32 = 7;
     pub const CHAT_COMMAND_SIGNED: i32 = 8;
@@ -135,8 +140,10 @@ pub mod c2s_777 {
     pub const CLIENT_TICK_END: i32 = 13;
     pub const CLIENT_INFORMATION: i32 = 14;
     pub const CONFIGURATION_ACKNOWLEDGED: i32 = 16;
+    pub const CONTAINER_CLICK: i32 = 18;
     pub const CONTAINER_CLOSE: i32 = 19;
     pub const CUSTOM_PAYLOAD: i32 = 22;
+    pub const INTERACT: i32 = 26;
     pub const KEEP_ALIVE: i32 = 28;
     pub const MOVE_PLAYER_POS: i32 = 30;
     pub const MOVE_PLAYER_POS_ROT: i32 = 31;
@@ -148,6 +155,7 @@ pub mod c2s_777 {
     pub const PLAYER_INPUT: i32 = 43;
     pub const PLAYER_LOADED: i32 = 44;
     pub const PONG: i32 = 45;
+    pub const PUNCH: i32 = 46;
     pub const SET_CARRIED_ITEM: i32 = 54;
     pub const USE_ITEM_ON: i32 = 66;
     pub const USE_ITEM: i32 = 67;
@@ -164,8 +172,10 @@ pub mod c2s_767 {
     pub const CLIENT_COMMAND: i32 = 0x09;
     pub const CLIENT_INFORMATION: i32 = 0x0A;
     pub const CONFIGURATION_ACKNOWLEDGED: i32 = 0x0C;
+    pub const CONTAINER_CLICK: i32 = 0x0E;
     pub const CONTAINER_CLOSE: i32 = 0x0F;
     pub const CUSTOM_PAYLOAD: i32 = 0x12;
+    pub const INTERACT: i32 = 0x16;
     pub const KEEP_ALIVE: i32 = 0x18;
     pub const MOVE_PLAYER_POS: i32 = 0x1A;
     pub const MOVE_PLAYER_POS_ROT: i32 = 0x1B;
@@ -174,14 +184,20 @@ pub mod c2s_767 {
     pub const PLAYER_ABILITIES: i32 = 0x23;
     pub const PLAYER_ACTION: i32 = 0x24;
     pub const PLAYER_COMMAND: i32 = 0x25;
+    pub const PLAYER_INPUT: i32 = 0x26;
     pub const PONG: i32 = 0x27;
     pub const SET_CARRIED_ITEM: i32 = 0x2F;
+    pub const SWING: i32 = 0x36;
     pub const USE_ITEM_ON: i32 = 0x38;
     pub const USE_ITEM: i32 = 0x39;
 }
 
 /// Translate C->S Play packets (`777 -> 767`).
-pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationActions> {
+pub fn translate_c2s(
+    ctx: &mut ConnectionTranslator,
+    packet_id: i32,
+    payload: &[u8],
+) -> WireResult<TranslationActions> {
     match packet_id {
         c2s_777::ACCEPT_TELEPORTATION => {
             // Sunrise 777 carries (id: VarInt, x: f64, y: f64, z: f64, yaw: f32, pitch: f32);
@@ -194,6 +210,16 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
                 c2s_767::ACCEPT_TELEPORTATION,
                 w.data,
             ))
+        }
+        c2s_777::ATTACK => {
+            // Sunrise 777 split ATTACK out of INTERACT: (id: VarInt) -> 767 use_entity (type 1 = ATTACK).
+            let mut r = Reader::new(payload);
+            let entity_id = r.varint()?;
+            let mut w = Writer::with_capacity(8);
+            w.varint(entity_id);
+            w.varint(1); // ATTACK
+            w.bool(ctx.last_shift);
+            Ok(TranslationActions::forward_one(c2s_767::INTERACT, w.data))
         }
         c2s_777::CHAT_ACK => Ok(TranslationActions::forward_one(
             c2s_767::CHAT_ACK,
@@ -236,14 +262,62 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             next_state: Some(ProtocolState::Configuration),
             ..TranslationActions::default()
         }),
-        c2s_777::CONTAINER_CLOSE => Ok(TranslationActions::forward_one(
-            c2s_767::CONTAINER_CLOSE,
-            payload.to_vec(),
-        )),
+        c2s_777::CONTAINER_CLICK => {
+            let out = containers::translate_container_click_777_to_767(payload, &ctx.containers)?;
+            Ok(TranslationActions::forward_one(
+                c2s_767::CONTAINER_CLICK,
+                out,
+            ))
+        }
+        c2s_777::CONTAINER_CLOSE => {
+            let mut r = Reader::new(payload);
+            let container_id = r.varint()?;
+            ctx.containers.close_container(container_id);
+            let mut w = Writer::with_capacity(1);
+            w.u8(container_id as u8);
+            Ok(TranslationActions::forward_one(
+                c2s_767::CONTAINER_CLOSE,
+                w.data,
+            ))
+        }
         c2s_777::CUSTOM_PAYLOAD => Ok(TranslationActions::forward_one(
             c2s_767::CUSTOM_PAYLOAD,
             payload.to_vec(),
         )),
+        c2s_777::INTERACT => {
+            // Sunrise 777 merges INTERACT and INTERACT_AT into (id, hand, location: LpVec3, secondary).
+            // In MC 1.21.1 (767), Entity.interactAt returns PASS for all vanilla entities except
+            // ArmorStand, while mobs/villagers/vehicles handle INTERACT (type 0). Emit INTERACT_AT
+            // (type 2) followed by INTERACT (type 0) so both paths work across vanilla and modded entities.
+            let mut r = Reader::new(payload);
+            let entity_id = r.varint()?;
+            let hand = r.varint()?;
+            let location = read_lp_vec3(&mut r)?;
+            let sneaking = r.bool()?;
+
+            let mut interact_at = Writer::with_capacity(24);
+            interact_at.varint(entity_id);
+            interact_at.varint(2); // INTERACT_AT
+            interact_at.f32(location[0] as f32);
+            interact_at.f32(location[1] as f32);
+            interact_at.f32(location[2] as f32);
+            interact_at.varint(hand);
+            interact_at.bool(sneaking);
+
+            let mut interact = Writer::with_capacity(12);
+            interact.varint(entity_id);
+            interact.varint(0); // INTERACT
+            interact.varint(hand);
+            interact.bool(sneaking);
+
+            Ok(TranslationActions {
+                forward: vec![
+                    (c2s_767::INTERACT, interact_at.data),
+                    (c2s_767::INTERACT, interact.data),
+                ],
+                ..TranslationActions::default()
+            })
+        }
         c2s_777::KEEP_ALIVE => Ok(TranslationActions::forward_one(
             c2s_767::KEEP_ALIVE,
             payload.to_vec(),
@@ -286,17 +360,57 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
                 None => Ok(TranslationActions::drop_packet()),
             }
         }
-        c2s_777::PLAYER_COMMAND => {
-            let out = translate_player_command_777_to_767(payload)?;
-            Ok(TranslationActions::forward_one(
+        c2s_777::PLAYER_COMMAND => match translate_player_command_777_to_767(payload)? {
+            Some(out) => Ok(TranslationActions::forward_one(
                 c2s_767::PLAYER_COMMAND,
                 out,
-            ))
+            )),
+            None => Ok(TranslationActions::drop_packet()),
+        },
+        c2s_777::PLAYER_INPUT => {
+            // Sunrise 777 flags: fwd=1, bwd=2, left=4, right=8, jump=16, shift=32, sprint=64.
+            let mut r = Reader::new(payload);
+            let flags = r.u8()?;
+            let fwd = (flags & 1) != 0;
+            let bwd = (flags & 2) != 0;
+            let left = (flags & 4) != 0;
+            let right = (flags & 8) != 0;
+            let jump = (flags & 16) != 0;
+            let shift = (flags & 32) != 0;
+
+            let mut actions = TranslationActions::default();
+            if shift != ctx.last_shift {
+                ctx.last_shift = shift;
+                let mut w = Writer::with_capacity(12);
+                w.varint(ctx.player_entity_id);
+                w.varint(if shift { 0 } else { 1 }); // 0 = PRESS_SHIFT_KEY, 1 = RELEASE_SHIFT_KEY
+                w.varint(0);
+                actions.forward.push((c2s_767::PLAYER_COMMAND, w.data));
+            }
+            if ctx.in_vehicle {
+                // MC 1.21.1 `aho` (steer_vehicle): sideways (left=+1, right=-1), forward (fwd=+1, bwd=-1),
+                // flags (bit 0 = jump, bit 1 = shift/unmount).
+                let sideways = (i8::from(left) - i8::from(right)) as f32;
+                let forward = (i8::from(fwd) - i8::from(bwd)) as f32;
+                let steer_flags = (if jump { 1u8 } else { 0 }) | (if shift { 2u8 } else { 0 });
+                let mut w = Writer::with_capacity(9);
+                w.f32(sideways);
+                w.f32(forward);
+                w.u8(steer_flags);
+                actions.forward.push((c2s_767::PLAYER_INPUT, w.data));
+            }
+            Ok(actions)
         }
         c2s_777::PONG => Ok(TranslationActions::forward_one(
             c2s_767::PONG,
             payload.to_vec(),
         )),
+        c2s_777::PUNCH => {
+            // Sunrise 777 PUNCH (Empty) -> MC 1.21.1 SWING (0x36, hand = main hand 0).
+            let mut w = Writer::with_capacity(1);
+            w.varint(0);
+            Ok(TranslationActions::forward_one(c2s_767::SWING, w.data))
+        }
         c2s_777::SET_CARRIED_ITEM => Ok(TranslationActions::forward_one(
             c2s_767::SET_CARRIED_ITEM,
             payload.to_vec(),
@@ -309,14 +423,33 @@ pub fn translate_c2s(packet_id: i32, payload: &[u8]) -> WireResult<TranslationAc
             c2s_767::USE_ITEM,
             payload.to_vec(),
         )),
-        c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_INPUT | c2s_777::PLAYER_LOADED => {
-            Ok(TranslationActions::drop_packet())
-        }
+        c2s_777::CLIENT_TICK_END | c2s_777::PLAYER_LOADED => Ok(TranslationActions::drop_packet()),
         _ => Ok(TranslationActions::drop_packet()),
     }
 }
 
-/// Convert 777's trailing `flags: u8` (`bit 0 = on_ground`) to 767's `on_ground: bool`.
+/// Decode Sunrise `777`'s compact `LpVec3` wire format (`sunrise-protocol/src/buf.rs`).
+fn read_lp_vec3(r: &mut Reader<'_>) -> WireResult<[f64; 3]> {
+    let lowest = u64::from(r.u8()?);
+    if lowest == 0 {
+        return Ok([0.0; 3]);
+    }
+    let middle = u64::from(r.u8()?);
+    let highest = u64::from(r.u32()?);
+    let buffer = (highest << 16) | (middle << 8) | lowest;
+    let mut scale = lowest & 3;
+    if (lowest & 4) == 4 {
+        scale |= u64::from(r.varint()? as u32) << 2;
+    }
+    let s = scale as f64;
+    let unpack = |v: u64| ((v & 32767) as f64).min(32766.0) * 2.0 / 32766.0 - 1.0;
+    Ok([
+        unpack(buffer >> 3) * s,
+        unpack(buffer >> 18) * s,
+        unpack(buffer >> 33) * s,
+    ])
+}
+
 /// Strip the trailing 1-byte `LastSeenMessages.Update` checksum added after MC 1.21.1 (767).
 fn strip_trailing_last_seen_checksum(payload: &[u8]) -> WireResult<Vec<u8>> {
     if payload.is_empty() {
@@ -344,17 +477,20 @@ fn translate_player_action_777_to_767(payload: &[u8]) -> WireResult<Option<Vec<u
 
 /// Remap Sunrise 777 `ServerboundPlayerCommandPacket` action ordinals to MC 1.21.1 (767):
 /// 767 had `0 = PRESS_SHIFT_KEY` and `1 = RELEASE_SHIFT_KEY`, shifting 777's `0..=6`
-/// (`STOP_SLEEPING..=START_FALL_FLYING`) up by +2.
-fn translate_player_command_777_to_767(payload: &[u8]) -> WireResult<Vec<u8>> {
+/// (`STOP_SLEEPING..=START_FALL_FLYING`) up by +2. Out-of-range actions are dropped.
+fn translate_player_command_777_to_767(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
     let entity_id = r.varint()?;
     let action_777 = r.varint()?;
     let data = r.varint()?;
+    if !(0..=6).contains(&action_777) {
+        return Ok(None);
+    }
     let mut w = Writer::with_capacity(payload.len());
     w.varint(entity_id);
     w.varint(action_777 + 2);
     w.varint(data);
-    Ok(w.data)
+    Ok(Some(w.data))
 }
 
 /// Strip the `world_border: bool` field added to `ServerboundUseItemOnPacket` after 1.21.1 (767).
@@ -401,13 +537,18 @@ pub fn translate_s2c(
             Vec::new(),
         )),
         s2c_767::LOGIN => {
-            let (out, dim) = translate_login_767_to_777(payload)?;
+            let (out, dim, entity_id, info) =
+                translate_login_767_to_777(payload, &ctx.dimension_types)?;
+            ctx.player_entity_id = entity_id;
             ctx.current_dimension = dim;
+            ctx.section_count = (info.height / 16).max(1) as usize;
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
         }
         s2c_767::RESPAWN => {
-            let (out, dim) = translate_respawn_767_to_777(payload)?;
+            let (out, dim, info) = translate_respawn_767_to_777(payload, &ctx.dimension_types)?;
             ctx.current_dimension = dim;
+            ctx.section_count = (info.height / 16).max(1) as usize;
+            ctx.reset_dimension_state();
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -440,14 +581,24 @@ pub fn translate_s2c(
             Ok(TranslationActions::forward_one(s2c_777::ADD_ENTITY, out))
         }
         s2c_767::CONTAINER_SET_CONTENT => {
-            let out = translate_container_set_content_767_to_777(payload, &ctx.remap, registry)?;
+            let out = containers::translate_container_set_content_767_to_777(
+                payload,
+                &mut ctx.containers,
+                &ctx.remap,
+                registry,
+            )?;
             Ok(TranslationActions::forward_one(
                 s2c_777::CONTAINER_SET_CONTENT,
                 out,
             ))
         }
         s2c_767::CONTAINER_SET_SLOT => {
-            let out = translate_container_set_slot_767_to_777(payload, &ctx.remap, registry)?;
+            let out = containers::translate_container_set_slot_767_to_777(
+                payload,
+                &mut ctx.containers,
+                &ctx.remap,
+                registry,
+            )?;
             Ok(TranslationActions::forward_one(
                 s2c_777::CONTAINER_SET_SLOT,
                 out,
@@ -577,20 +728,26 @@ pub fn translate_s2c(
         )),
         s2c_767::DISCONNECT => Ok(TranslationActions::forward_one(
             s2c_777::DISCONNECT,
-            payload.to_vec(),
+            crate::translate::text::translate_text_component_bytes(payload)?,
         )),
-        s2c_767::SYSTEM_CHAT => Ok(TranslationActions::forward_one(
-            s2c_777::SYSTEM_CHAT,
-            payload.to_vec(),
-        )),
+        s2c_767::SYSTEM_CHAT => {
+            let mut r = Reader::new(payload);
+            let mut w = Writer::with_capacity(payload.len());
+            crate::translate::text::translate_text_component_767_to_777(&mut r, &mut w)?;
+            w.bool(r.bool()?);
+            Ok(TranslationActions::forward_one(s2c_777::SYSTEM_CHAT, w.data))
+        }
         s2c_767::SET_ACTION_BAR_TEXT => Ok(TranslationActions::forward_one(
             s2c_777::SET_ACTION_BAR_TEXT,
-            payload.to_vec(),
+            crate::translate::text::translate_text_component_bytes(payload)?,
         )),
-        s2c_767::TAB_LIST => Ok(TranslationActions::forward_one(
-            s2c_777::TAB_LIST,
-            payload.to_vec(),
-        )),
+        s2c_767::TAB_LIST => {
+            let mut r = Reader::new(payload);
+            let mut w = Writer::with_capacity(payload.len());
+            crate::translate::text::translate_text_component_767_to_777(&mut r, &mut w)?;
+            crate::translate::text::translate_text_component_767_to_777(&mut r, &mut w)?;
+            Ok(TranslationActions::forward_one(s2c_777::TAB_LIST, w.data))
+        }
         s2c_767::CHUNK_BATCH_START => Ok(TranslationActions::forward_one(
             s2c_777::CHUNK_BATCH_START,
             payload.to_vec(),
@@ -619,14 +776,26 @@ pub fn translate_s2c(
             s2c_777::SET_SIMULATION_DISTANCE,
             payload.to_vec(),
         )),
+        s2c_767::SET_SUBTITLE_TEXT => Ok(TranslationActions::forward_one(
+            s2c_777::SET_SUBTITLE_TEXT,
+            crate::translate::text::translate_text_component_bytes(payload)?,
+        )),
         s2c_767::GAME_EVENT => Ok(TranslationActions::forward_one(
             s2c_777::GAME_EVENT,
             payload.to_vec(),
         )),
-        s2c_767::CHANGE_DIFFICULTY => Ok(TranslationActions::forward_one(
-            s2c_777::CHANGE_DIFFICULTY,
-            payload.to_vec(),
-        )),
+        s2c_767::CHANGE_DIFFICULTY => {
+            let mut r = Reader::new(payload);
+            let difficulty = r.u8()?;
+            let locked = r.bool()?;
+            let mut w = Writer::with_capacity(2);
+            w.varint(i32::from(difficulty));
+            w.bool(locked);
+            Ok(TranslationActions::forward_one(
+                s2c_777::CHANGE_DIFFICULTY,
+                w.data,
+            ))
+        }
         s2c_767::PLAYER_ABILITIES => Ok(TranslationActions::forward_one(
             s2c_777::PLAYER_ABILITIES,
             payload.to_vec(),
@@ -639,18 +808,41 @@ pub fn translate_s2c(
             s2c_777::SET_EXPERIENCE,
             payload.to_vec(),
         )),
-        s2c_767::SET_HELD_SLOT => Ok(TranslationActions::forward_one(
-            s2c_777::SET_HELD_SLOT,
-            payload.to_vec(),
-        )),
-        s2c_767::CONTAINER_CLOSE => Ok(TranslationActions::forward_one(
-            s2c_777::CONTAINER_CLOSE,
-            payload.to_vec(),
-        )),
-        s2c_767::CONTAINER_SET_DATA => Ok(TranslationActions::forward_one(
-            s2c_777::CONTAINER_SET_DATA,
-            payload.to_vec(),
-        )),
+        s2c_767::SET_HELD_SLOT => {
+            let mut r = Reader::new(payload);
+            let slot = r.i8()?;
+            let mut w = Writer::with_capacity(5);
+            w.varint(i32::from(slot));
+            Ok(TranslationActions::forward_one(
+                s2c_777::SET_HELD_SLOT,
+                w.data,
+            ))
+        }
+        s2c_767::CONTAINER_CLOSE => {
+            let mut r = Reader::new(payload);
+            let window_id = r.u8()?;
+            ctx.containers.close_container(i32::from(window_id));
+            let mut w = Writer::with_capacity(2);
+            w.varint(i32::from(window_id));
+            Ok(TranslationActions::forward_one(
+                s2c_777::CONTAINER_CLOSE,
+                w.data,
+            ))
+        }
+        s2c_767::CONTAINER_SET_DATA => {
+            let mut r = Reader::new(payload);
+            let window_id = r.u8()?;
+            let property = r.i16()?;
+            let value = r.i16()?;
+            let mut w = Writer::with_capacity(6);
+            w.varint(i32::from(window_id));
+            w.i16(property);
+            w.i16(value);
+            Ok(TranslationActions::forward_one(
+                s2c_777::CONTAINER_SET_DATA,
+                w.data,
+            ))
+        }
         s2c_767::BLOCK_CHANGED_ACK => Ok(TranslationActions::forward_one(
             s2c_777::BLOCK_CHANGED_ACK,
             payload.to_vec(),
@@ -691,10 +883,23 @@ pub fn translate_s2c(
             s2c_777::SET_CAMERA,
             payload.to_vec(),
         )),
-        s2c_767::OPEN_SIGN_EDITOR => Ok(TranslationActions::forward_one(
-            s2c_777::OPEN_SIGN_EDITOR,
-            payload.to_vec(),
-        )),
+        s2c_767::OPEN_SCREEN => {
+            let out = containers::translate_open_screen_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, out))
+        }
+        s2c_767::OPEN_SIGN_EDITOR => {
+            let mut r = Reader::new(payload);
+            let pos = r.i64()?;
+            let is_front = r.bool()?;
+            let mut w = Writer::with_capacity(9);
+            w.i64(pos);
+            // Verified in sunrise-protocol SignSide: 0 = back, 1 = front.
+            w.varint(i32::from(is_front));
+            Ok(TranslationActions::forward_one(
+                s2c_777::OPEN_SIGN_EDITOR,
+                w.data,
+            ))
+        }
         s2c_767::TAKE_ITEM_ENTITY => Ok(TranslationActions::forward_one(
             s2c_777::TAKE_ITEM_ENTITY,
             payload.to_vec(),
@@ -715,7 +920,40 @@ fn encode_c2s_play_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<u8>
         .collect()
 }
 
-fn translate_spawn_info(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<String> {
+fn lookup_dimension_info(
+    dimension_types: &[(String, DimensionInfo)],
+    dim_type: i32,
+    dimension: &str,
+) -> DimensionInfo {
+    if dim_type >= 0 {
+        if let Some((_, info)) = dimension_types.get(dim_type as usize) {
+            return *info;
+        }
+    }
+    match dimension {
+        "minecraft:the_nether" => DimensionInfo {
+            min_y: 0,
+            height: 256,
+            sea_level: 32,
+        },
+        "minecraft:the_end" => DimensionInfo {
+            min_y: 0,
+            height: 256,
+            sea_level: 0,
+        },
+        _ => DimensionInfo {
+            min_y: -64,
+            height: 384,
+            sea_level: 63,
+        },
+    }
+}
+
+fn translate_spawn_info(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    dimension_types: &[(String, DimensionInfo)],
+) -> WireResult<(String, DimensionInfo)> {
     let dim_type = r.varint()?;
     let dimension = r.string(256)?;
     let seed = r.i64()?;
@@ -724,6 +962,7 @@ fn translate_spawn_info(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<String
     let is_debug = r.bool()?;
     let is_flat = r.bool()?;
     let has_death = r.bool()?;
+    let info = lookup_dimension_info(dimension_types, dim_type, &dimension);
 
     w.varint(dim_type);
     w.string(&dimension);
@@ -748,16 +987,20 @@ fn translate_spawn_info(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<String
     let portal_cooldown = r.varint()?;
     w.varint(portal_cooldown);
     // Sunrise 777 appends `sea_level: VarInt` (absent in 767).
-    w.varint(63);
-    Ok(dimension)
+    w.varint(info.sea_level);
+    Ok((dimension, info))
 }
 
 /// Translate `Login` (JoinGame) from 767 to 777.
-pub fn translate_login_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String)> {
+pub fn translate_login_767_to_777(
+    payload: &[u8],
+    dimension_types: &[(String, DimensionInfo)],
+) -> WireResult<(Vec<u8>, String, i32, DimensionInfo)> {
     let mut r = Reader::new(payload);
     let mut w = Writer::with_capacity(payload.len() + 8);
 
-    w.i32(r.i32()?); // entity_id
+    let entity_id = r.i32()?;
+    w.i32(entity_id); // entity_id
     w.bool(r.bool()?); // hardcore
     let level_count = r.count(256)?;
     w.varint(level_count as i32);
@@ -771,20 +1014,23 @@ pub fn translate_login_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String
     w.bool(r.bool()?); // show_death_screen
     w.bool(r.bool()?); // do_limited_crafting
 
-    let dimension = translate_spawn_info(&mut r, &mut w)?;
+    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types)?;
     // Sunrise 777 `Login` includes `online_mode: bool` right before `enforces_secure_chat`.
     w.bool(false);
     w.bool(r.bool()?); // enforces_secure_chat
-    Ok((w.data, dimension))
+    Ok((w.data, dimension, entity_id, dim_info))
 }
 
 /// Translate `Respawn` from 767 to 777.
-pub fn translate_respawn_767_to_777(payload: &[u8]) -> WireResult<(Vec<u8>, String)> {
+pub fn translate_respawn_767_to_777(
+    payload: &[u8],
+    dimension_types: &[(String, DimensionInfo)],
+) -> WireResult<(Vec<u8>, String, DimensionInfo)> {
     let mut r = Reader::new(payload);
     let mut w = Writer::with_capacity(payload.len() + 8);
-    let dimension = translate_spawn_info(&mut r, &mut w)?;
+    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types)?;
     w.u8(r.u8()?); // data_to_keep
-    Ok((w.data, dimension))
+    Ok((w.data, dimension, dim_info))
 }
 
 /// Translate `LevelChunkWithLight` from 767 to 777, remapping modded block state IDs
@@ -1235,8 +1481,8 @@ fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
     let x = r.f64()?;
     let y = r.f64()?;
     let z = r.f64()?;
-    let yaw = r.u8()?;
-    let pitch = r.u8()?;
+    let yaw = r.i8()?;
+    let pitch = r.i8()?;
     let on_ground = r.bool()?;
 
     let mut w = Writer::with_capacity(64);
@@ -1254,100 +1500,29 @@ fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
     Ok(w.data)
 }
 
-/// Translate `ContainerSetContent` (`767 -> 777`), remapping modded item IDs.
+/// Translate `ContainerSetContent` (`767 -> 777`), remapping modded item IDs and
+/// translating data component patches via [`crate::translate::item`].
 ///
-/// Because 1.21.1 (`767`) data component patches are not length-prefixed per slot (and modded
-/// servers can emit custom component types), encountering a slot with `added > 0` components
-/// consumes the remainder of the buffer and pads all remaining slots (plus the carried slot)
-/// with empty `0` slots so multi-slot packets never trigger a fatal `UnexpectedEof`.
+/// If an unknown/modded component forces draining the remaining buffer, trailing slots
+/// (plus the carried slot) are padded with empty `0` slots so multi-slot packets never
+/// trigger a fatal `UnexpectedEof`.
 pub fn translate_container_set_content_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
-    let mut r = Reader::new(payload);
-    let window_id = r.u8()?;
-    let state_id = r.varint()?;
-    let slot_count = r.count(256)?;
-
-    let mut w = Writer::with_capacity(payload.len());
-    w.varint(i32::from(window_id)); // 777 uses VarInt container_id
-    w.varint(state_id);
-    w.varint(slot_count as i32);
-    let mut synced = true;
-    for _ in 0..slot_count {
-        if synced {
-            synced = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
-        } else {
-            w.varint(0);
-        }
-    }
-    if synced {
-        let _ = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?; // carried item
-    } else {
-        w.varint(0);
-    }
-    Ok(w.data)
+    let mut cache = containers::ContainerShadowCache::new();
+    containers::translate_container_set_content_767_to_777(payload, &mut cache, remap, registry)
 }
 
-/// Translate `ContainerSetSlot` (`767 -> 777`), remapping modded item IDs.
+/// Translate `ContainerSetSlot` (`767 -> 777`), remapping modded item IDs and components.
 pub fn translate_container_set_slot_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
-    let mut r = Reader::new(payload);
-    let window_id = r.i8()?;
-    let state_id = r.varint()?;
-    let slot = r.i16()?;
-
-    let mut w = Writer::with_capacity(payload.len() + 4);
-    w.varint(i32::from(window_id)); // 777 uses VarInt container_id
-    w.varint(state_id);
-    w.i16(slot);
-    let _ = translate_slot_767_to_777(&mut r, &mut w, remap, registry)?;
-    Ok(w.data)
-}
-
-/// Translate one 767 slot into 777 format.
-///
-/// Returns `Ok(true)` if the reader remains aligned at the next slot boundary, or `Ok(false)`
-/// if unskippable `added > 0` component patches forced draining the remaining buffer.
-fn translate_slot_767_to_777(
-    r: &mut Reader<'_>,
-    w: &mut Writer,
-    remap: &RemapTable,
-    registry: &BridgeRegistry,
-) -> WireResult<bool> {
-    let count = r.varint()?;
-    if count <= 0 {
-        w.varint(0);
-        return Ok(true);
-    }
-    let item_id = r.varint()?;
-    let mapped_item = remap.remap_item(item_id, registry);
-    let added = r.count(256)?;
-    let removed = r.count(256)?;
-
-    w.varint(count);
-    w.varint(mapped_item);
-    // Strip 767-specific data component patches (component IDs differ across 1.21.1 and 26.3)
-    // when emitting the clean 777 slot representation.
-    w.varint(0);
-    w.varint(0);
-    if added == 0 {
-        // Removed component patches are plain VarInt component type IDs, so we can skip them
-        // cleanly and keep parsing subsequent slots in multi-slot packets.
-        for _ in 0..removed {
-            let _ = r.varint()?;
-        }
-        Ok(true)
-    } else {
-        // Added component payloads are unframed and may use modded DataComponentTypes; drain
-        // the remainder and let multi-slot callers pad trailing slots with empty (0) entries.
-        let _ = r.take_rest();
-        Ok(false)
-    }
+    let mut cache = containers::ContainerShadowCache::new();
+    containers::translate_container_set_slot_767_to_777(payload, &mut cache, remap, registry)
 }
 
 #[cfg(test)]
@@ -1432,7 +1607,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 25565,
         });
-        ctx.state = ProtocolState::Play;
+        ctx.set_state(ProtocolState::Play);
 
         let mut pw = Writer::new();
         pw.string("nf_demo:echo");
@@ -1449,18 +1624,22 @@ mod tests {
 
     #[test]
     fn translates_c2s_movement_flags_and_chat_packet_ids() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
         let mut mw = Writer::new();
         mw.f64(10.0);
         mw.f64(64.0);
         mw.f64(-5.0);
         mw.u8(0x03); // on_ground + horizontal_collision
 
-        let m_act = translate_c2s(c2s_777::MOVE_PLAYER_POS, &mw.data).unwrap();
+        let m_act = translate_c2s(&mut ctx, c2s_777::MOVE_PLAYER_POS, &mw.data).unwrap();
         assert_eq!(m_act.forward[0].0, c2s_767::MOVE_PLAYER_POS);
         assert_eq!(m_act.forward[0].1.len(), 25);
         assert_eq!(m_act.forward[0].1[24], 1);
 
-        let chat = translate_c2s(c2s_777::CHAT, b"hello\x00").unwrap();
+        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, b"hello\x00").unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hello".to_vec())]);
     }
 
@@ -1489,8 +1668,10 @@ mod tests {
         lw.varint(0); // portal_cooldown
         lw.bool(false); // enforces_secure_chat
 
-        let (lout, dim) = translate_login_767_to_777(&lw.data).unwrap();
+        let (lout, dim, entity_id, info) = translate_login_767_to_777(&lw.data, &[]).unwrap();
         assert_eq!(dim, "minecraft:overworld");
+        assert_eq!(entity_id, 7);
+        assert_eq!(info.sea_level, 63);
         let mut lr = Reader::new(&lout);
         assert_eq!(lr.i32().unwrap(), 7);
         assert!(!lr.bool().unwrap());
@@ -1538,15 +1719,16 @@ mod tests {
         let mut remap = RemapTable::new();
         remap.record_item(2_000, "create:wrench".into());
 
-        // 4 inventory slots + 1 carried slot:
+        // 5 inventory slots + 1 carried slot:
         // slot 0: plain modded item
-        // slot 1: removed-only component patches (stays aligned!)
-        // slot 2: plain item after removed-only slot (still translated!)
-        // slot 3: added component patch with arbitrary modded bytes (drains rest, pads carried)
+        // slot 1: removed-only component patches (12 -> 16, 15 dropped; stays aligned!)
+        // slot 2: vanilla item with valid added component (damage = 5; stays aligned!)
+        // slot 3: plain item after added-component slot (still translated!)
+        // slot 4: unknown modded component id 99 + arbitrary bytes (drains rest, pads carried)
         let mut pw = Writer::new();
         pw.u8(0); // window_id
         pw.varint(7); // state_id
-        pw.varint(4); // slot_count
+        pw.varint(5); // slot_count
 
         // slot 0
         pw.varint(1);
@@ -1559,27 +1741,35 @@ mod tests {
         pw.varint(10);
         pw.varint(0);
         pw.varint(2);
-        pw.varint(12); // removed component id 1
-        pw.varint(15); // removed component id 2
+        pw.varint(12); // attribute_modifiers -> 16
+        pw.varint(15); // hide_tooltip -> dropped
 
-        // slot 2 (plain item)
+        // slot 2 (valid added damage = 5)
         pw.varint(5);
+        pw.varint(42);
+        pw.varint(1);
+        pw.varint(0);
+        pw.varint(3); // damage
+        pw.varint(5);
+
+        // slot 3 (plain item after valid component slot)
+        pw.varint(2);
         pw.varint(42);
         pw.varint(0);
         pw.varint(0);
 
-        // slot 3 (added = 1, removed = 0 + arbitrary unframed payload + trailing carried slot)
+        // slot 4 (added = 1, unknown modded component id 99 + arbitrary bytes)
         pw.varint(1);
         pw.varint(2_000);
         pw.varint(1);
         pw.varint(0);
-        pw.bytes(&[0x03, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+        pw.bytes(&[99, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
 
         let out = translate_container_set_content_767_to_777(&pw.data, &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 0); // window_id
         assert_eq!(r.varint().unwrap(), 7); // state_id
-        assert_eq!(r.varint().unwrap(), 4); // slot_count
+        assert_eq!(r.varint().unwrap(), 5); // slot_count
 
         // slot 0
         assert_eq!(r.varint().unwrap(), 1);
@@ -1587,19 +1777,28 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 0);
 
-        // slot 1
+        // slot 1 (12 -> 16, 15 dropped)
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 0);
-        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 16);
 
-        // slot 2 (survived after removed-only slot 1; vanilla item 42 maps to 69 in 26.3)
+        // slot 2 (damage = 5 preserved; vanilla item 42 maps to 69 in 26.3)
         assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 69);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 5);
+
+        // slot 3 (survived after valid added component in slot 2!)
+        assert_eq!(r.varint().unwrap(), 2);
         assert_eq!(r.varint().unwrap(), 69);
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 0);
 
-        // slot 3 (item emitted with stripped components)
+        // slot 4 (item emitted with 0 components after unknown modded id 99)
         assert_eq!(r.varint().unwrap(), 1);
         assert_eq!(r.varint().unwrap(), 888);
         assert_eq!(r.varint().unwrap(), 0);
@@ -1770,6 +1969,10 @@ mod tests {
 
     #[test]
     fn strips_position_fields_from_777_accept_teleportation() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
         let mut w = Writer::new();
         w.varint(42);
         w.f64(1.0);
@@ -1777,7 +1980,7 @@ mod tests {
         w.f64(-2.0);
         w.f32(90.0);
         w.f32(0.0);
-        let actions = translate_c2s(c2s_777::ACCEPT_TELEPORTATION, &w.data).unwrap();
+        let actions = translate_c2s(&mut ctx, c2s_777::ACCEPT_TELEPORTATION, &w.data).unwrap();
         assert_eq!(actions.forward.len(), 1);
         assert_eq!(actions.forward[0].0, c2s_767::ACCEPT_TELEPORTATION);
         let mut r = Reader::new(&actions.forward[0].1);
@@ -1787,11 +1990,15 @@ mod tests {
 
     #[test]
     fn strips_last_seen_checksum_from_777_chat_and_signed_command() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
         let sample = vec![0x05, b'h', b'e', b'l', b'l', b'o', 0xAB];
-        let chat = translate_c2s(c2s_777::CHAT, &sample).unwrap();
+        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, &sample).unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, sample[..6].to_vec())]);
 
-        let cmd = translate_c2s(c2s_777::CHAT_COMMAND_SIGNED, &sample).unwrap();
+        let cmd = translate_c2s(&mut ctx, c2s_777::CHAT_COMMAND_SIGNED, &sample).unwrap();
         assert_eq!(
             cmd.forward,
             vec![(c2s_767::CHAT_COMMAND_SIGNED, sample[..6].to_vec())]
@@ -1800,6 +2007,10 @@ mod tests {
 
     #[test]
     fn strips_world_border_bool_from_777_use_item_on() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
         let mut w = Writer::new();
         w.varint(0); // hand
         w.i64(0x1122334455667788); // packed pos
@@ -1810,7 +2021,7 @@ mod tests {
         w.bool(false); // inside
         w.bool(true); // 777-only world_border
         w.varint(7); // sequence
-        let actions = translate_c2s(c2s_777::USE_ITEM_ON, &w.data).unwrap();
+        let actions = translate_c2s(&mut ctx, c2s_777::USE_ITEM_ON, &w.data).unwrap();
         assert_eq!(actions.forward[0].0, c2s_767::USE_ITEM_ON);
         let mut r = Reader::new(&actions.forward[0].1);
         assert_eq!(r.varint().unwrap(), 0);
@@ -1826,13 +2037,17 @@ mod tests {
 
     #[test]
     fn remaps_777_player_action_and_player_command_ordinals() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
         // PlayerAction: 0 -> 0, 1 -> drop, 3 (STOP_DESTROY) -> 2, 8 (STAB) -> drop
         let mut stop = Writer::new();
         stop.varint(3);
         stop.i64(0);
         stop.u8(1);
         stop.varint(9);
-        let out = translate_c2s(c2s_777::PLAYER_ACTION, &stop.data).unwrap();
+        let out = translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &stop.data).unwrap();
         let mut r = Reader::new(&out.forward[0].1);
         assert_eq!(r.varint().unwrap(), 2);
 
@@ -1841,20 +2056,666 @@ mod tests {
         drop_dir.i64(0);
         drop_dir.u8(1);
         drop_dir.varint(9);
-        assert!(translate_c2s(c2s_777::PLAYER_ACTION, &drop_dir.data)
+        assert!(translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &drop_dir.data)
             .unwrap()
             .forward
             .is_empty());
 
-        // PlayerCommand: 1 (START_SPRINTING in 777) -> 3 (START_SPRINTING in 767)
-        let mut sprint = Writer::new();
-        sprint.varint(10);
-        sprint.varint(1);
-        sprint.varint(0);
-        let out = translate_c2s(c2s_777::PLAYER_COMMAND, &sprint.data).unwrap();
-        let mut r = Reader::new(&out.forward[0].1);
-        assert_eq!(r.varint().unwrap(), 10);
+        // PlayerCommand: 0 -> 2, 1 -> 3, 6 -> 8; out-of-range -1 and 7 -> drop.
+        for (action_777, expected_767) in [(0, Some(2)), (1, Some(3)), (6, Some(8)), (-1, None), (7, None)] {
+            let mut cmd = Writer::new();
+            cmd.varint(10);
+            cmd.varint(action_777);
+            cmd.varint(0);
+            let out = translate_c2s(&mut ctx, c2s_777::PLAYER_COMMAND, &cmd.data).unwrap();
+            match expected_767 {
+                Some(exp) => {
+                    assert_eq!(out.forward.len(), 1);
+                    assert_eq!(out.forward[0].0, c2s_767::PLAYER_COMMAND);
+                    let mut r = Reader::new(&out.forward[0].1);
+                    assert_eq!(r.varint().unwrap(), 10);
+                    assert_eq!(r.varint().unwrap(), exp);
+                    assert_eq!(r.varint().unwrap(), 0);
+                }
+                None => assert!(out.forward.is_empty(), "expected drop for action {action_777}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_set_simulation_distance_0x62_and_set_subtitle_text_0x63() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        let mut sim = Writer::new();
+        sim.varint(12);
+        let sim_act = translate_s2c(&mut ctx, 0x62, &sim.data, &reg).unwrap();
+        assert_eq!(sim_act.forward, vec![(s2c_777::SET_SIMULATION_DISTANCE, sim.data)]);
+
+        let mut sub = Writer::new();
+        write_nbt_text(&mut sub, "Wave 1A");
+        let sub_act = translate_s2c(&mut ctx, 0x63, &sub.data, &reg).unwrap();
+        assert_eq!(sub_act.forward, vec![(s2c_777::SET_SUBTITLE_TEXT, sub.data)]);
+    }
+
+    #[test]
+    fn teleport_entity_preserves_negative_yaw_and_pitch() {
+        let mut w = Writer::new();
+        w.varint(77);
+        w.f64(1.5);
+        w.f64(64.0);
+        w.f64(-3.25);
+        w.i8(-64); // -90.0 deg
+        w.i8(-32); // -45.0 deg
+        w.bool(true);
+
+        let out = translate_teleport_entity_767_to_777(&w.data).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 77);
+        assert_eq!(r.f64().unwrap(), 1.5);
+        assert_eq!(r.f64().unwrap(), 64.0);
+        assert_eq!(r.f64().unwrap(), -3.25);
+        assert_eq!(r.f64().unwrap(), 0.0);
+        assert_eq!(r.f64().unwrap(), 0.0);
+        assert_eq!(r.f64().unwrap(), 0.0);
+        assert!((r.f32().unwrap() - (-90.0)).abs() < 1e-4);
+        assert!((r.f32().unwrap() - (-45.0)).abs() < 1e-4);
+        assert_eq!(r.i32().unwrap(), 0);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn converts_five_type_width_mismatches_including_high_window_ids_and_sign_side() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // 1. S2C CONTAINER_CLOSE (0x12 -> 17): u8(200) -> VarInt(200)
+        let close_s2c = translate_s2c(&mut ctx, s2c_767::CONTAINER_CLOSE, &[200], &reg).unwrap();
+        assert_eq!(close_s2c.forward.len(), 1);
+        assert_eq!(close_s2c.forward[0].0, s2c_777::CONTAINER_CLOSE);
+        let mut r = Reader::new(&close_s2c.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 200);
+        assert_eq!(r.remaining(), 0);
+
+        // 1b. C2S CONTAINER_CLOSE (19 -> 0x0F): VarInt(200) -> u8(200)
+        let mut cw = Writer::new();
+        cw.varint(200);
+        let close_c2s = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &cw.data).unwrap();
+        assert_eq!(close_c2s.forward, vec![(c2s_767::CONTAINER_CLOSE, vec![200])]);
+
+        // 2. S2C CONTAINER_SET_DATA (0x14 -> 19): u8(200), i16, i16 -> VarInt(200), i16, i16
+        let mut dw = Writer::new();
+        dw.u8(200);
+        dw.i16(3);
+        dw.i16(-12);
+        let data_act = translate_s2c(&mut ctx, s2c_767::CONTAINER_SET_DATA, &dw.data, &reg).unwrap();
+        assert_eq!(data_act.forward[0].0, s2c_777::CONTAINER_SET_DATA);
+        let mut r = Reader::new(&data_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 200);
+        assert_eq!(r.i16().unwrap(), 3);
+        assert_eq!(r.i16().unwrap(), -12);
+        assert_eq!(r.remaining(), 0);
+
+        // 3. S2C SET_HELD_SLOT (0x53 -> 107): i8 -> VarInt
+        let held_act = translate_s2c(&mut ctx, s2c_767::SET_HELD_SLOT, &[5], &reg).unwrap();
+        assert_eq!(held_act.forward[0].0, s2c_777::SET_HELD_SLOT);
+        let mut r = Reader::new(&held_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.remaining(), 0);
+
+        // 4. S2C CHANGE_DIFFICULTY (0x0B -> 10): u8, bool -> VarInt, bool
+        let mut diff_w = Writer::new();
+        diff_w.u8(3); // Hard
+        diff_w.bool(true);
+        let diff_act = translate_s2c(&mut ctx, s2c_767::CHANGE_DIFFICULTY, &diff_w.data, &reg).unwrap();
+        assert_eq!(diff_act.forward[0].0, s2c_777::CHANGE_DIFFICULTY);
+        let mut r = Reader::new(&diff_act.forward[0].1);
         assert_eq!(r.varint().unwrap(), 3);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+
+        // 5. S2C OPEN_SIGN_EDITOR (0x34 -> 61): pos, bool -> pos, SignSide VarInt (1=front, 0=back)
+        for (is_front, expected_varint) in [(true, 1), (false, 0)] {
+            let mut sw = Writer::new();
+            sw.i64(0x0102_0304_0506_0708);
+            sw.bool(is_front);
+            let sign_act = translate_s2c(&mut ctx, s2c_767::OPEN_SIGN_EDITOR, &sw.data, &reg).unwrap();
+            assert_eq!(sign_act.forward[0].0, s2c_777::OPEN_SIGN_EDITOR);
+            let mut r = Reader::new(&sign_act.forward[0].1);
+            assert_eq!(r.i64().unwrap(), 0x0102_0304_0506_0708);
+            assert_eq!(r.varint().unwrap(), expected_varint);
+            assert_eq!(r.remaining(), 0);
+        }
+    }
+
+    #[test]
+    fn split_state_reconfiguration_keeps_c2s_in_play_and_avoids_query_race() {
+        use crate::translate::configuration::{
+            encode_sunrise_payloads_query, s2c_767 as cfg_s2c, SunrisePayloadState,
+        };
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // Seed an incomplete neoforge:split fragment to ensure reset_split clears it.
+        let mut frag = Writer::new();
+        frag.varint(4);
+        frag.u8(1); // First
+        frag.bytes(b"abc");
+        ctx.negotiator.feed_split_part(&frag.data).unwrap();
+
+        // S2C StartConfiguration transitions ONLY s2c_state and appends sunrise:payloads Query.
+        let start_act = ctx
+            .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg)
+            .unwrap();
+        assert_eq!(ctx.s2c_state, ProtocolState::Configuration);
+        assert_eq!(ctx.c2s_state, ProtocolState::Play);
+        assert_eq!(
+            start_act.forward,
+            vec![
+                (s2c_777::START_CONFIGURATION, Vec::new()),
+                encode_sunrise_payloads_query(),
+            ]
+        );
+        assert_eq!(
+            ctx.sunrise_payloads,
+            SunrisePayloadState::AwaitingOffer {
+                pending_finish: None,
+            }
+        );
+
+        // Partial split buffer must have been cleared (a Last fragment now errors).
+        let mut last = Writer::new();
+        last.varint(2);
+        last.u8(2);
+        last.u8(b'z');
+        assert!(ctx.negotiator.feed_split_part(&last.data).is_err());
+
+        // In-flight C2S Play packet must still route to play::translate_c2s (CHAT strips checksum).
+        let chat = ctx.translate_c2s(c2s_777::CHAT, b"hi\x00").unwrap();
+        assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hi".to_vec())]);
+
+        // Early FinishConfiguration from server is held in pending_finish.
+        let held = ctx
+            .translate_s2c(cfg_s2c::FINISH_CONFIGURATION, &[], &reg)
+            .unwrap();
+        assert!(held.forward.is_empty());
+        assert_eq!(
+            ctx.sunrise_payloads,
+            SunrisePayloadState::AwaitingOffer {
+                pending_finish: Some(Vec::new()),
+            }
+        );
+
+        // C2S ConfigurationAcknowledged transitions c2s_state without clobbering pending_finish
+        // or sending a duplicate sunrise:payloads Query.
+        let ack = ctx
+            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[])
+            .unwrap();
+        assert_eq!(ctx.c2s_state, ProtocolState::Configuration);
+        assert!(ack.reply_to_sender.is_empty());
+        assert_eq!(
+            ctx.sunrise_payloads,
+            SunrisePayloadState::AwaitingOffer {
+                pending_finish: Some(Vec::new()),
+            }
+        );
+    }
+
+    #[test]
+    fn login_and_respawn_apply_dynamic_section_count_sea_level_and_reset_state() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+        ctx.dimension_types = vec![
+            (
+                "mod:tall".to_owned(),
+                DimensionInfo {
+                    min_y: -128,
+                    height: 512,
+                    sea_level: 100,
+                },
+            ),
+            (
+                "minecraft:the_nether".to_owned(),
+                DimensionInfo {
+                    min_y: 0,
+                    height: 256,
+                    sea_level: 32,
+                },
+            ),
+            (
+                "minecraft:the_end".to_owned(),
+                DimensionInfo {
+                    min_y: 0,
+                    height: 256,
+                    sea_level: 0,
+                },
+            ),
+        ];
+
+        let write_spawn = |w: &mut Writer, dim_type: i32, dim: &str| {
+            w.varint(dim_type);
+            w.string(dim);
+            w.i64(42);
+            w.u8(0);
+            w.i8(-1);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+            w.varint(0);
+        };
+
+        // LOGIN into modded 512-tall dimension -> 32 sections, sea_level 100, entity_id 123.
+        let mut lw = Writer::new();
+        lw.i32(123);
+        lw.bool(false);
+        lw.varint(1);
+        lw.string("mod:tall");
+        lw.varint(20);
+        lw.varint(10);
+        lw.varint(10);
+        lw.bool(false);
+        lw.bool(true);
+        lw.bool(false);
+        write_spawn(&mut lw, 0, "mod:tall");
+        lw.bool(false);
+
+        let login_act = translate_s2c(&mut ctx, s2c_767::LOGIN, &lw.data, &reg).unwrap();
+        assert_eq!(ctx.player_entity_id, 123);
+        assert_eq!(ctx.current_dimension, "mod:tall");
+        assert_eq!(ctx.section_count, 32);
+        let mut r = Reader::new(&login_act.forward[0].1);
+        assert_eq!(r.i32().unwrap(), 123);
+        let _ = r.bool().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.string(256).unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
         assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(256).unwrap(), "mod:tall");
+        let _ = r.i64().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), 100); // sea_level
+
+        // Populate dimension-scoped state before RESPAWN.
+        ctx.entities.insert(55, 10);
+        ctx.in_vehicle = true;
+        ctx.last_shift = true;
+
+        // RESPAWN into Nether -> 16 sections, sea_level 32, dimension state cleared.
+        let mut rw = Writer::new();
+        write_spawn(&mut rw, 1, "minecraft:the_nether");
+        rw.u8(0);
+        let resp_act = translate_s2c(&mut ctx, s2c_767::RESPAWN, &rw.data, &reg).unwrap();
+        assert_eq!(ctx.current_dimension, "minecraft:the_nether");
+        assert_eq!(ctx.section_count, 16);
+        assert!(ctx.entities.is_empty());
+        assert!(!ctx.in_vehicle);
+        assert!(!ctx.last_shift);
+        let mut r = Reader::new(&resp_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(256).unwrap(), "minecraft:the_nether");
+        let _ = r.i64().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), 32);
+
+        // RESPAWN into End via name fallback (out-of-range dim_type) -> 16 sections, sea_level 0.
+        let mut ew = Writer::new();
+        write_spawn(&mut ew, 99, "minecraft:the_end");
+        ew.u8(0);
+        let end_act = translate_s2c(&mut ctx, s2c_767::RESPAWN, &ew.data, &reg).unwrap();
+        assert_eq!(ctx.section_count, 16);
+        let mut r = Reader::new(&end_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 99);
+        assert_eq!(r.string(256).unwrap(), "minecraft:the_end");
+        let _ = r.i64().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.varint().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.bool().unwrap();
+        let _ = r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn rewrites_legacy_text_events_in_play_text_packets() {
+        use crate::wire::{read_nbt_value, write_nbt_value, NbtValue};
+        use std::collections::BTreeMap;
+
+        let make_legacy = |label: &str| -> Vec<u8> {
+            let mut click = BTreeMap::new();
+            click.insert("action".to_owned(), NbtValue::String("open_url".to_owned()));
+            click.insert("value".to_owned(), NbtValue::String("https://example.com".to_owned()));
+            let mut hover = BTreeMap::new();
+            hover.insert("action".to_owned(), NbtValue::String("show_text".to_owned()));
+            hover.insert("contents".to_owned(), NbtValue::String("tip".to_owned()));
+            let mut root = BTreeMap::new();
+            root.insert("text".to_owned(), NbtValue::String(label.to_owned()));
+            root.insert("clickEvent".to_owned(), NbtValue::Compound(click));
+            root.insert("hoverEvent".to_owned(), NbtValue::Compound(hover));
+            let mut w = Writer::new();
+            write_nbt_value(&mut w, &NbtValue::Compound(root));
+            w.data
+        };
+
+        let assert_rewritten = |r: &mut Reader<'_>, expected_label: &str| {
+            let NbtValue::Compound(m) = read_nbt_value(r).unwrap() else {
+                panic!("expected compound");
+            };
+            assert_eq!(m.get("text"), Some(&NbtValue::String(expected_label.to_owned())));
+            assert!(!m.contains_key("clickEvent"));
+            assert!(!m.contains_key("hoverEvent"));
+            let Some(NbtValue::Compound(click)) = m.get("click_event") else {
+                panic!("expected click_event");
+            };
+            assert_eq!(click.get("url"), Some(&NbtValue::String("https://example.com".to_owned())));
+            let Some(NbtValue::Compound(hover)) = m.get("hover_event") else {
+                panic!("expected hover_event");
+            };
+            assert_eq!(hover.get("value"), Some(&NbtValue::String("tip".to_owned())));
+        };
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // DISCONNECT
+        let disc = translate_s2c(&mut ctx, s2c_767::DISCONNECT, &make_legacy("bye"), &reg).unwrap();
+        assert_eq!(disc.forward[0].0, s2c_777::DISCONNECT);
+        let mut r = Reader::new(&disc.forward[0].1);
+        assert_rewritten(&mut r, "bye");
+        assert_eq!(r.remaining(), 0);
+
+        // SYSTEM_CHAT (with trailing overlay bool)
+        let mut chat_in = make_legacy("chat");
+        chat_in.push(1);
+        let chat = translate_s2c(&mut ctx, s2c_767::SYSTEM_CHAT, &chat_in, &reg).unwrap();
+        assert_eq!(chat.forward[0].0, s2c_777::SYSTEM_CHAT);
+        let mut r = Reader::new(&chat.forward[0].1);
+        assert_rewritten(&mut r, "chat");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+
+        // SET_ACTION_BAR_TEXT
+        let ab = translate_s2c(&mut ctx, s2c_767::SET_ACTION_BAR_TEXT, &make_legacy("bar"), &reg).unwrap();
+        assert_eq!(ab.forward[0].0, s2c_777::SET_ACTION_BAR_TEXT);
+        let mut r = Reader::new(&ab.forward[0].1);
+        assert_rewritten(&mut r, "bar");
+        assert_eq!(r.remaining(), 0);
+
+        // TAB_LIST (header + footer)
+        let mut tab_in = make_legacy("hdr");
+        tab_in.extend_from_slice(&make_legacy("ftr"));
+        let tab = translate_s2c(&mut ctx, s2c_767::TAB_LIST, &tab_in, &reg).unwrap();
+        assert_eq!(tab.forward[0].0, s2c_777::TAB_LIST);
+        let mut r = Reader::new(&tab.forward[0].1);
+        assert_rewritten(&mut r, "hdr");
+        assert_rewritten(&mut r, "ftr");
+        assert_eq!(r.remaining(), 0);
+
+        // SET_SUBTITLE_TEXT
+        let sub = translate_s2c(&mut ctx, s2c_767::SET_SUBTITLE_TEXT, &make_legacy("sub"), &reg).unwrap();
+        assert_eq!(sub.forward[0].0, s2c_777::SET_SUBTITLE_TEXT);
+        let mut r = Reader::new(&sub.forward[0].1);
+        assert_rewritten(&mut r, "sub");
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn translates_attack_interact_and_punch_packets() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.last_shift = true;
+
+        // ATTACK (1 -> 0x16, type=1, sneaking=ctx.last_shift)
+        let mut atk = Writer::new();
+        atk.varint(55);
+        let atk_act = translate_c2s(&mut ctx, c2s_777::ATTACK, &atk.data).unwrap();
+        assert_eq!(atk_act.forward.len(), 1);
+        assert_eq!(atk_act.forward[0].0, c2s_767::INTERACT);
+        let mut r = Reader::new(&atk_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 55);
+        assert_eq!(r.varint().unwrap(), 1); // ATTACK
+        assert!(r.bool().unwrap()); // sneaking
+        assert_eq!(r.remaining(), 0);
+
+        // INTERACT (26 -> 0x16 INTERACT_AT + INTERACT)
+        let mut inter = Writer::new();
+        inter.varint(9); // entity_id
+        inter.varint(1); // off-hand
+        inter.lp_vec3([0.25, 1.0, -0.5]);
+        inter.bool(false); // secondary / sneaking
+        let inter_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter.data).unwrap();
+        assert_eq!(inter_act.forward.len(), 2);
+
+        assert_eq!(inter_act.forward[0].0, c2s_767::INTERACT);
+        let mut r = Reader::new(&inter_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 9);
+        assert_eq!(r.varint().unwrap(), 2); // INTERACT_AT
+        assert!((r.f32().unwrap() - 0.25).abs() < 1e-3);
+        assert!((r.f32().unwrap() - 1.0).abs() < 1e-3);
+        assert!((r.f32().unwrap() - (-0.5)).abs() < 1e-3);
+        assert_eq!(r.varint().unwrap(), 1); // hand
+        assert!(!r.bool().unwrap()); // sneaking
+        assert_eq!(r.remaining(), 0);
+
+        assert_eq!(inter_act.forward[1].0, c2s_767::INTERACT);
+        let mut r = Reader::new(&inter_act.forward[1].1);
+        assert_eq!(r.varint().unwrap(), 9);
+        assert_eq!(r.varint().unwrap(), 0); // INTERACT
+        assert_eq!(r.varint().unwrap(), 1); // hand
+        assert!(!r.bool().unwrap()); // sneaking
+        assert_eq!(r.remaining(), 0);
+
+        // INTERACT with zero LpVec3 (`[0x00]`)
+        let mut inter_zero = Writer::new();
+        inter_zero.varint(12);
+        inter_zero.varint(0);
+        inter_zero.lp_vec3([0.0, 0.0, 0.0]);
+        inter_zero.bool(true);
+        let iz_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter_zero.data).unwrap();
+        assert_eq!(iz_act.forward.len(), 2);
+        let mut r = Reader::new(&iz_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 12);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.f32().unwrap(), 0.0);
+        assert_eq!(r.f32().unwrap(), 0.0);
+        assert_eq!(r.f32().unwrap(), 0.0);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert!(r.bool().unwrap());
+
+        // PUNCH (46 Empty -> SWING 0x36 hand=0)
+        let punch_act = translate_c2s(&mut ctx, c2s_777::PUNCH, &[]).unwrap();
+        assert_eq!(punch_act.forward.len(), 1);
+        assert_eq!(punch_act.forward[0].0, c2s_767::SWING);
+        let mut r = Reader::new(&punch_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn player_input_tracks_shift_edges_and_emits_steer_vehicle_when_mounted() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.player_entity_id = 42;
+
+        // No shift, not mounted -> empty forward.
+        let idle = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0]).unwrap();
+        assert!(idle.forward.is_empty());
+
+        // Press shift (bit 5 = 32) -> emits PLAYER_COMMAND 0 (PRESS_SHIFT_KEY).
+        let press = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32]).unwrap();
+        assert_eq!(press.forward.len(), 1);
+        assert_eq!(press.forward[0].0, c2s_767::PLAYER_COMMAND);
+        let mut r = Reader::new(&press.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert!(ctx.last_shift);
+
+        // Hold shift -> no duplicate PLAYER_COMMAND emitted.
+        let hold = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32]).unwrap();
+        assert!(hold.forward.is_empty());
+
+        // Release shift -> emits PLAYER_COMMAND 1 (RELEASE_SHIFT_KEY).
+        let rel = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0]).unwrap();
+        assert_eq!(rel.forward.len(), 1);
+        assert_eq!(rel.forward[0].0, c2s_767::PLAYER_COMMAND);
+        let mut r = Reader::new(&rel.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert!(!ctx.last_shift);
+
+        // Mounted: fwd(1) + left(4) + jump(16) + shift(32) = 53
+        // -> PLAYER_COMMAND PRESS_SHIFT_KEY + steer_vehicle(sideways=+1.0, forward=+1.0, flags=0x03).
+        ctx.in_vehicle = true;
+        let steer = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[1 | 4 | 16 | 32]).unwrap();
+        assert_eq!(steer.forward.len(), 2);
+        assert_eq!(steer.forward[0].0, c2s_767::PLAYER_COMMAND);
+        assert_eq!(steer.forward[1].0, c2s_767::PLAYER_INPUT);
+        let mut r = Reader::new(&steer.forward[1].1);
+        assert_eq!(r.f32().unwrap(), 1.0); // left = +1.0
+        assert_eq!(r.f32().unwrap(), 1.0); // forward = +1.0
+        assert_eq!(r.u8().unwrap(), 0x03); // jump(1) | shift(2)
+        assert_eq!(r.remaining(), 0);
+
+        // Mounted: bwd(2) + right(8) = 10 -> RELEASE_SHIFT_KEY + steer_vehicle(sideways=-1.0, forward=-1.0, flags=0x00).
+        let steer_back = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[2 | 8]).unwrap();
+        assert_eq!(steer_back.forward.len(), 2);
+        assert_eq!(steer_back.forward[0].0, c2s_767::PLAYER_COMMAND);
+        let mut r = Reader::new(&steer_back.forward[1].1);
+        assert_eq!(r.f32().unwrap(), -1.0); // right = -1.0
+        assert_eq!(r.f32().unwrap(), -1.0); // backward = -1.0
+        assert_eq!(r.u8().unwrap(), 0x00);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn routes_open_screen_and_container_lifecycle_through_play_translator() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Play);
+
+        // OPEN_SCREEN (0x33 -> 60)
+        let mut open = Writer::new();
+        open.varint(3);
+        open.varint(12); // crafting
+        write_nbt_text(&mut open, "Workbench");
+        let open_act = translate_s2c(&mut ctx, s2c_767::OPEN_SCREEN, &open.data, &reg).unwrap();
+        assert_eq!(open_act.forward.len(), 1);
+        assert_eq!(open_act.forward[0].0, s2c_777::OPEN_SCREEN);
+        let mut r = Reader::new(&open_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 12);
+
+        // CONTAINER_SET_CONTENT populates cache for container 3 with enchanted item 42 (-> 69 in 777).
+        let mut slot_767 = Writer::new();
+        slot_767.varint(1);
+        slot_767.varint(42);
+        slot_767.varint(1); // added: damage = 9
+        slot_767.varint(0);
+        slot_767.varint(3);
+        slot_767.varint(9);
+
+        let mut content = Writer::new();
+        content.u8(3);
+        content.varint(5);
+        content.varint(1);
+        content.bytes(&slot_767.data);
+        content.varint(0); // carried empty
+        let _ = translate_s2c(&mut ctx, s2c_767::CONTAINER_SET_CONTENT, &content.data, &reg).unwrap();
+
+        // CONTAINER_CLICK resolves hashed (69, 1) back to exact full 767 bytes with damage=9.
+        let mut click = Writer::new();
+        click.varint(3);
+        click.varint(5);
+        click.i16(0);
+        click.i8(0);
+        click.varint(0); // PICKUP
+        click.varint(1);
+        click.i16(0);
+        click.bool(false); // slot cleared
+        click.bool(true); // carried has (69, 1)
+        click.varint(69);
+        click.varint(1);
+        click.varint(0);
+        click.varint(0);
+        let click_act = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data).unwrap();
+        assert_eq!(click_act.forward.len(), 1);
+        assert_eq!(click_act.forward[0].0, c2s_767::CONTAINER_CLICK);
+        let mut cr = Reader::new(&click_act.forward[0].1);
+        assert_eq!(cr.u8().unwrap(), 3);
+        assert_eq!(cr.varint().unwrap(), 5);
+        assert_eq!(cr.i16().unwrap(), 0);
+        assert_eq!(cr.i8().unwrap(), 0);
+        assert_eq!(cr.varint().unwrap(), 0);
+        assert_eq!(cr.varint().unwrap(), 1);
+        assert_eq!(cr.i16().unwrap(), 0);
+        assert_eq!(cr.varint().unwrap(), 0);
+        assert_eq!(cr.rest(), slot_767.data.as_slice());
+
+        // C2S CONTAINER_CLOSE removes container 3 from cache.
+        let mut close = Writer::new();
+        close.varint(3);
+        let _ = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &close.data).unwrap();
+        let after_close = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data).unwrap();
+        let mut acr = Reader::new(&after_close.forward[0].1);
+        let _ = acr.u8().unwrap();
+        let _ = acr.varint().unwrap();
+        let _ = acr.i16().unwrap();
+        let _ = acr.i8().unwrap();
+        let _ = acr.varint().unwrap();
+        let _ = acr.varint().unwrap();
+        let _ = acr.i16().unwrap();
+        let _ = acr.varint().unwrap();
+        // Uncached fallback emits empty patch (0 added, 0 removed), NOT damage=9.
+        assert_eq!(acr.varint().unwrap(), 1);
+        assert_eq!(acr.varint().unwrap(), 42);
+        assert_eq!(acr.varint().unwrap(), 0);
+        assert_eq!(acr.varint().unwrap(), 0);
+        assert_eq!(acr.remaining(), 0);
     }
 }

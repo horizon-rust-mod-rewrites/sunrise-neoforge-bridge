@@ -116,6 +116,12 @@ impl NeoForgeNegotiator {
         &self.offered_channels
     }
 
+    /// Clear any in-progress `neoforge:split` reassembly buffer (e.g. on reconfiguration).
+    pub fn reset_split(&mut self) {
+        self.split_buf.clear();
+        self.split_active = false;
+    }
+
     /// Handle one S2C Configuration `CustomPayload` (`channel`, `body`).
     pub fn handle_config_payload(
         &mut self,

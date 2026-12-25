@@ -2,10 +2,14 @@
 //! Configuration, and Play states.
 
 pub mod configuration;
+pub mod containers;
 pub mod handshake;
+pub mod item;
 pub mod login;
+pub mod particle;
 pub mod play;
 pub mod registry_data;
+pub mod text;
 
 use crate::api::{BridgeRegistry, ChannelSpec, SessionInfo};
 use crate::neoforge::NeoForgeNegotiator;
@@ -81,6 +85,14 @@ pub enum ProtocolState {
     Play,
 }
 
+/// Vertical bounds and sea level of a dimension type from `minecraft:dimension_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DimensionInfo {
+    pub min_y: i32,
+    pub height: i32,
+    pub sea_level: i32,
+}
+
 /// Actions emitted by the translator for a single inbound packet.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TranslationActions {
@@ -100,6 +112,8 @@ pub struct TranslationActions {
     /// Optional updated biome global palette bit width derived from `minecraft:worldgen/biome`
     /// `RegistryData` during Configuration.
     pub biome_global_bits: Option<u8>,
+    /// Optional parsed `minecraft:dimension_type` entries captured from `RegistryData`.
+    pub dimension_types: Option<Vec<(String, DimensionInfo)>>,
 }
 
 impl TranslationActions {
@@ -118,13 +132,16 @@ impl TranslationActions {
 /// Per-connection translation context shared between the client->server and server->client directions.
 #[derive(Debug)]
 pub struct ConnectionTranslator {
-    pub state: ProtocolState,
+    pub c2s_state: ProtocolState,
+    pub s2c_state: ProtocolState,
     pub upstream: UpstreamTarget,
     pub session: SessionInfo,
     pub negotiator: NeoForgeNegotiator,
     pub remap: RemapTable,
     /// Local state for mirroring Sunrise's `sunrise:payloads` Configuration negotiation.
     pub sunrise_payloads: configuration::SunrisePayloadState,
+    /// Dimension type registry entries `(id, info)` indexed by 767 dimension type ordinal.
+    pub dimension_types: Vec<(String, DimensionInfo)>,
     /// Current dimension identifier (used by 777's `SetDefaultSpawnPosition` GlobalPos).
     pub current_dimension: String,
     /// Number of vertical chunk sections in the current dimension (default 24 for Overworld -64..320).
@@ -133,6 +150,19 @@ pub struct ConnectionTranslator {
     pub block_global_bits: u8,
     /// Biome global palette bit width (6 for ~65 biomes).
     pub biome_global_bits: u8,
+    /// Local player's entity ID captured from `Login`.
+    pub player_entity_id: i32,
+    /// Last sneak/shift state sent by the client.
+    pub last_shift: bool,
+    /// Whether the local player is currently riding a vehicle.
+    pub in_vehicle: bool,
+    /// Authoritative `767` container/inventory slot cache for `HashedSlot` resolution.
+    pub containers: containers::ContainerShadowCache,
+    /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
+    pub entities: std::collections::HashMap<i32, i32>,
+    /// Running chat global index counter (populated by upcoming chat translation wave).
+    #[allow(dead_code)]
+    pub chat_global_index: i32,
 }
 
 impl ConnectionTranslator {
@@ -147,17 +177,40 @@ impl ConnectionTranslator {
     ) -> Self {
         let server_addr = upstream.socket_addr();
         Self {
-            state: ProtocolState::Handshake,
+            c2s_state: ProtocolState::Handshake,
+            s2c_state: ProtocolState::Handshake,
             upstream,
             session: SessionInfo::new(server_addr, String::new(), [0u8; 16]),
             negotiator: NeoForgeNegotiator::with_extra_channels(extra_channels),
             remap: RemapTable::new(),
             sunrise_payloads: configuration::SunrisePayloadState::Idle,
+            dimension_types: Vec::new(),
             current_dimension: "minecraft:overworld".to_owned(),
             section_count: 24,
             block_global_bits: crate::vanilla_map::SUNRISE_26_3_BLOCK_GLOBAL_BITS,
             biome_global_bits: 6,
+            player_entity_id: 0,
+            last_shift: false,
+            in_vehicle: false,
+            containers: containers::ContainerShadowCache::new(),
+            entities: std::collections::HashMap::new(),
+            chat_global_index: 0,
         }
+    }
+
+    /// Set both `c2s_state` and `s2c_state` to `state` (helper for tests).
+    #[allow(dead_code)]
+    pub fn set_state(&mut self, state: ProtocolState) {
+        self.c2s_state = state;
+        self.s2c_state = state;
+    }
+
+    /// Clear per-dimension entity and riding/shift tracking state (e.g. on `Respawn`).
+    pub fn reset_dimension_state(&mut self) {
+        self.entities.clear();
+        self.containers.clear();
+        self.in_vehicle = false;
+        self.last_shift = false;
     }
 
     /// Translate one packet arriving from the Sunrise 777 client bound for the NeoForge 767 server.
@@ -166,7 +219,7 @@ impl ConnectionTranslator {
         packet_id: i32,
         payload: &[u8],
     ) -> WireResult<TranslationActions> {
-        let mut actions = match self.state {
+        let mut actions = match self.c2s_state {
             ProtocolState::Handshake => {
                 handshake::translate_c2s(packet_id, payload, &self.upstream)?
             }
@@ -175,18 +228,38 @@ impl ConnectionTranslator {
             ProtocolState::Configuration => {
                 configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
             }
-            ProtocolState::Play => play::translate_c2s(packet_id, payload)?,
+            ProtocolState::Play => play::translate_c2s(self, packet_id, payload)?,
         };
         if let Some(next) = actions.next_state {
-            if next == ProtocolState::Configuration {
-                self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
-                    pending_finish: None,
-                };
-                actions
-                    .reply_to_sender
-                    .push(configuration::encode_sunrise_payloads_query());
+            match (self.c2s_state, next) {
+                (ProtocolState::Play, ProtocolState::Configuration) => {
+                    // Only transition C2S state; S2C may already have transitioned on StartConfiguration.
+                    self.c2s_state = ProtocolState::Configuration;
+                    if matches!(self.sunrise_payloads, configuration::SunrisePayloadState::Idle) {
+                        self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
+                            pending_finish: None,
+                        };
+                        actions
+                            .reply_to_sender
+                            .push(configuration::encode_sunrise_payloads_query());
+                    }
+                }
+                (_, ProtocolState::Configuration) => {
+                    self.negotiator.reset_split();
+                    self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
+                        pending_finish: None,
+                    };
+                    actions
+                        .reply_to_sender
+                        .push(configuration::encode_sunrise_payloads_query());
+                    self.c2s_state = ProtocolState::Configuration;
+                    self.s2c_state = ProtocolState::Configuration;
+                }
+                _ => {
+                    self.c2s_state = next;
+                    self.s2c_state = next;
+                }
             }
-            self.state = next;
         }
         Ok(actions)
     }
@@ -198,7 +271,7 @@ impl ConnectionTranslator {
         payload: &[u8],
         registry: &BridgeRegistry,
     ) -> WireResult<TranslationActions> {
-        let actions = match self.state {
+        let mut actions = match self.s2c_state {
             ProtocolState::Handshake => TranslationActions::drop_packet(),
             ProtocolState::Status => handshake::translate_status_s2c(packet_id, payload)?,
             ProtocolState::Login => login::translate_s2c(packet_id, payload, &mut self.session)?,
@@ -216,11 +289,26 @@ impl ConnectionTranslator {
         if let Some(bits) = actions.biome_global_bits {
             self.biome_global_bits = bits;
         }
+        if let Some(ref dims) = actions.dimension_types {
+            self.dimension_types = dims.clone();
+        }
         if let Some(next) = actions.next_state {
-            if next == ProtocolState::Configuration {
-                self.sunrise_payloads = configuration::SunrisePayloadState::Idle;
+            match (self.s2c_state, next) {
+                (ProtocolState::Play, ProtocolState::Configuration) => {
+                    // Keep c2s_state == Play so in-flight C2S Play packets still route to play::translate_c2s.
+                    self.s2c_state = ProtocolState::Configuration;
+                    self.negotiator.reset_split();
+                    self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
+                        pending_finish: None,
+                    };
+                    actions
+                        .forward
+                        .push(configuration::encode_sunrise_payloads_query());
+                }
+                _ => {
+                    self.s2c_state = next;
+                }
             }
-            self.state = next;
         }
         Ok(actions)
     }

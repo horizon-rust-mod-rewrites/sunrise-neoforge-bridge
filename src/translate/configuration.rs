@@ -4,8 +4,8 @@ use crate::api::{BridgeRegistry, ChannelProbeContext, SessionInfo};
 use crate::neoforge::{NeoForgeNegotiator, PayloadOutcome};
 use crate::remap::RemapTable;
 pub use crate::translate::registry_data::translate_registry_data_767_to_777;
-use crate::translate::{ProtocolState, TranslationActions};
-use crate::wire::{read_nbt_value, write_nbt_text, Reader, WireResult, Writer};
+use crate::translate::{DimensionInfo, ProtocolState, TranslationActions};
+use crate::wire::{read_nbt_value, write_nbt_text, NbtValue, Reader, WireResult, Writer};
 
 /// Channel used by Sunrise 26.3 for configuration-phase payload manifest negotiation.
 pub const SUNRISE_PAYLOADS_CHANNEL: &str = "sunrise:payloads";
@@ -282,8 +282,10 @@ pub fn translate_s2c(
             } else {
                 Vec::new()
             };
+            let translated = crate::translate::text::translate_text_component_bytes(payload)
+                .unwrap_or_else(|_| payload.to_vec());
             Ok(TranslationActions {
-                forward: vec![(s2c_777::DISCONNECT, payload.to_vec())],
+                forward: vec![(s2c_777::DISCONNECT, translated)],
                 disconnect_reason: Some(reason),
                 probed_channels,
                 ..TranslationActions::default()
@@ -313,10 +315,12 @@ pub fn translate_s2c(
         )),
         s2c_767::REGISTRY_DATA => {
             let biome_global_bits = parse_biome_global_bits(payload);
+            let dimension_types = parse_dimension_types(payload);
             let translated = translate_registry_data_767_to_777(payload)?;
             Ok(TranslationActions {
                 forward: vec![(s2c_777::REGISTRY_DATA, translated)],
                 biome_global_bits,
+                dimension_types,
                 ..TranslationActions::default()
             })
         }
@@ -371,6 +375,81 @@ fn parse_biome_global_bits(payload: &[u8]) -> Option<u8> {
     }
     let entry_count = r.count(65536).ok()?;
     Some(ceil_log2(entry_count))
+}
+
+/// Parse `minecraft:dimension_type` entries into `(entry_id, DimensionInfo)` ordered by ordinal.
+fn parse_dimension_types(payload: &[u8]) -> Option<Vec<(String, DimensionInfo)>> {
+    let mut r = Reader::new(payload);
+    let registry_id = r.string(32767).ok()?;
+    let normalized = registry_id.strip_prefix("minecraft:").unwrap_or(&registry_id);
+    if normalized != "dimension_type" {
+        return None;
+    }
+    let entry_count = r.count(65536).ok()?;
+    let mut out = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let entry_id = r.string(32767).ok()?;
+        let has_data = r.bool().ok()?;
+        let mut min_y = match entry_id.as_str() {
+            "minecraft:the_nether" | "minecraft:the_end" => 0,
+            _ => -64,
+        };
+        let mut height = match entry_id.as_str() {
+            "minecraft:the_nether" | "minecraft:the_end" => 256,
+            _ => 384,
+        };
+        let mut explicit_sea_level: Option<i32> = None;
+        let mut has_ceiling = false;
+
+        if has_data {
+            let NbtValue::Compound(map) = read_nbt_value(&mut r).ok()? else {
+                return None;
+            };
+            if let Some(v) = nbt_as_i32(map.get("min_y")) {
+                min_y = v;
+            }
+            if let Some(v) = nbt_as_i32(map.get("height")) {
+                height = v;
+            }
+            if let Some(v) = nbt_as_i32(map.get("sea_level")) {
+                explicit_sea_level = Some(v);
+            }
+            if nbt_as_i32(map.get("has_ceiling")) == Some(1) {
+                has_ceiling = true;
+            }
+        }
+
+        let raw_sea_level = if let Some(sl) = explicit_sea_level {
+            sl
+        } else if entry_id == "minecraft:the_nether" || has_ceiling {
+            32
+        } else if entry_id == "minecraft:the_end" {
+            0
+        } else {
+            63
+        };
+        let max_y = min_y.saturating_add(height);
+        let sea_level = raw_sea_level.clamp(min_y, max_y);
+        out.push((
+            entry_id,
+            DimensionInfo {
+                min_y,
+                height,
+                sea_level,
+            },
+        ));
+    }
+    Some(out)
+}
+
+fn nbt_as_i32(val: Option<&NbtValue>) -> Option<i32> {
+    match val? {
+        NbtValue::Int(v) => Some(*v),
+        NbtValue::Short(v) => Some(i32::from(*v)),
+        NbtValue::Byte(v) => Some(i32::from(*v)),
+        NbtValue::Long(v) => i32::try_from(*v).ok(),
+        _ => None,
+    }
 }
 
 fn ceil_log2(count: usize) -> u8 {
@@ -761,7 +840,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 25565,
         });
-        ctx.state = ProtocolState::Configuration;
+        ctx.set_state(ProtocolState::Configuration);
         assert_eq!(ctx.biome_global_bits, 6);
 
         let actions = ctx
@@ -775,5 +854,127 @@ mod tests {
         assert_eq!(ceil_log2(65), 7);
         assert_eq!(ceil_log2(128), 7);
         assert_eq!(ceil_log2(129), 8);
+    }
+
+    #[test]
+    fn parses_dimension_type_registry_data_and_computes_sea_level() {
+        use crate::translate::{ConnectionTranslator, UpstreamTarget};
+
+        let mut w = Writer::new();
+        w.string("minecraft:dimension_type");
+        w.varint(5);
+
+        // 0: vanilla overworld
+        w.string("minecraft:overworld");
+        w.bool(true);
+        let mut ow = BTreeMap::new();
+        ow.insert("min_y".to_owned(), NbtValue::Int(-64));
+        ow.insert("height".to_owned(), NbtValue::Int(384));
+        ow.insert("has_ceiling".to_owned(), NbtValue::Byte(0));
+        write_nbt_value(&mut w, &NbtValue::Compound(ow));
+
+        // 1: nether
+        w.string("minecraft:the_nether");
+        w.bool(true);
+        let mut nether = BTreeMap::new();
+        nether.insert("min_y".to_owned(), NbtValue::Int(0));
+        nether.insert("height".to_owned(), NbtValue::Int(256));
+        nether.insert("has_ceiling".to_owned(), NbtValue::Byte(1));
+        write_nbt_value(&mut w, &NbtValue::Compound(nether));
+
+        // 2: end
+        w.string("minecraft:the_end");
+        w.bool(true);
+        let mut end = BTreeMap::new();
+        end.insert("min_y".to_owned(), NbtValue::Int(0));
+        end.insert("height".to_owned(), NbtValue::Int(256));
+        end.insert("has_ceiling".to_owned(), NbtValue::Byte(0));
+        write_nbt_value(&mut w, &NbtValue::Compound(end));
+
+        // 3: modded tall dimension with explicit sea_level (Short)
+        w.string("mod:skylands");
+        w.bool(true);
+        let mut sky = BTreeMap::new();
+        sky.insert("min_y".to_owned(), NbtValue::Int(-128));
+        sky.insert("height".to_owned(), NbtValue::Int(512));
+        sky.insert("sea_level".to_owned(), NbtValue::Short(120));
+        write_nbt_value(&mut w, &NbtValue::Compound(sky));
+
+        // 4: ceiling dimension clamped to min_y..min_y+height
+        w.string("mod:shallow_cave");
+        w.bool(true);
+        let mut cave = BTreeMap::new();
+        cave.insert("min_y".to_owned(), NbtValue::Int(64));
+        cave.insert("height".to_owned(), NbtValue::Int(16));
+        cave.insert("has_ceiling".to_owned(), NbtValue::Byte(1));
+        write_nbt_value(&mut w, &NbtValue::Compound(cave));
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Configuration);
+        let actions = ctx
+            .translate_s2c(s2c_767::REGISTRY_DATA, &w.data, &reg)
+            .unwrap();
+        let dims = actions.dimension_types.expect("expected parsed dimension_types");
+        assert_eq!(dims.len(), 5);
+        assert_eq!(ctx.dimension_types, dims);
+        assert_eq!(
+            dims[0],
+            (
+                "minecraft:overworld".to_owned(),
+                DimensionInfo {
+                    min_y: -64,
+                    height: 384,
+                    sea_level: 63,
+                }
+            )
+        );
+        assert_eq!(
+            dims[1],
+            (
+                "minecraft:the_nether".to_owned(),
+                DimensionInfo {
+                    min_y: 0,
+                    height: 256,
+                    sea_level: 32,
+                }
+            )
+        );
+        assert_eq!(
+            dims[2],
+            (
+                "minecraft:the_end".to_owned(),
+                DimensionInfo {
+                    min_y: 0,
+                    height: 256,
+                    sea_level: 0,
+                }
+            )
+        );
+        assert_eq!(
+            dims[3],
+            (
+                "mod:skylands".to_owned(),
+                DimensionInfo {
+                    min_y: -128,
+                    height: 512,
+                    sea_level: 120,
+                }
+            )
+        );
+        assert_eq!(
+            dims[4],
+            (
+                "mod:shallow_cave".to_owned(),
+                DimensionInfo {
+                    min_y: 64,
+                    height: 16,
+                    sea_level: 64,
+                }
+            )
+        );
     }
 }

@@ -11,6 +11,7 @@ pub(crate) mod proxy;
 pub(crate) mod remap;
 pub(crate) mod translate;
 pub(crate) mod vanilla_map;
+pub(crate) mod vanilla_registries;
 pub(crate) mod wire;
 
 use mod_api::Hooks;

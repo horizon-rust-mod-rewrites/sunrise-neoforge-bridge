@@ -4,18 +4,60 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::api::{global_registry, ChannelFlow, ChannelSpec, SessionInfo};
 use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
-use crate::wire::{decode_raw_frame, read_raw_frame, write_frame};
+use crate::wire::{decode_raw_frame, read_raw_frame, write_frame, write_nbt_text, Writer};
 
 const NF_SCHEME_PREFIX: &str = "nf://";
 
 static PROXY_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
 static PROBED_CHANNELS: OnceLock<Mutex<HashMap<String, Vec<ChannelSpec>>>> = OnceLock::new();
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Encode a clientbound `DISCONNECT` packet for fatal `Login` or `Configuration` translation errors.
+fn encode_error_disconnect(state: ProtocolState, err: &str) -> Option<(i32, Vec<u8>)> {
+    let msg = format!("Bridge translation error: {err}");
+    match state {
+        ProtocolState::Login => {
+            let mut w = Writer::new();
+            let json = format!("{{\"text\":\"{}\"}}", escape_json_string(&msg));
+            w.string(&json);
+            Some((crate::translate::login::s2c::DISCONNECT, w.data))
+        }
+        ProtocolState::Configuration => {
+            let mut w = Writer::new();
+            write_nbt_text(&mut w, &msg);
+            Some((crate::translate::configuration::s2c_777::DISCONNECT, w.data))
+        }
+        ProtocolState::Handshake | ProtocolState::Status | ProtocolState::Play => None,
+    }
+}
 
 fn proxy_cache() -> &'static Mutex<HashMap<String, &'static str>> {
     PROXY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -73,7 +115,8 @@ pub fn rewrite_join_address(address: &str) -> &str {
 /// its static address string.
 pub fn ensure_proxy_for(upstream: UpstreamTarget) -> io::Result<&'static str> {
     let key = upstream.socket_addr();
-    if let Ok(cache) = proxy_cache().lock() {
+    {
+        let cache = lock_or_recover(proxy_cache());
         if let Some(&existing) = cache.get(&key) {
             return Ok(existing);
         }
@@ -83,7 +126,8 @@ pub fn ensure_proxy_for(upstream: UpstreamTarget) -> io::Result<&'static str> {
     let local_port = listener.local_addr()?.port();
     let local_str: &'static str = Box::leak(format!("127.0.0.1:{local_port}").into_boxed_str());
 
-    if let Ok(mut cache) = proxy_cache().lock() {
+    {
+        let mut cache = lock_or_recover(proxy_cache());
         cache.insert(key, local_str);
     }
 
@@ -112,11 +156,10 @@ struct DisconnectGuard {
 
 impl Drop for DisconnectGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.session.lock() {
-            if let Some(info) = guard.take() {
-                if let Ok(reg) = global_registry().read() {
-                    reg.fire_on_disconnect(&info);
-                }
+        let info = lock_or_recover(&self.session).take();
+        if let Some(info) = info {
+            if let Ok(reg) = global_registry().read() {
+                reg.fire_on_disconnect(&info);
             }
         }
     }
@@ -127,13 +170,10 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
     let server_addr = upstream.socket_addr();
     let server_stream = TcpStream::connect(&server_addr)?;
     let _ = server_stream.set_nodelay(true);
-    let _ = server_stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = client_stream.set_read_timeout(Some(Duration::from_secs(60)));
 
-    let extra_channels = probed_channels_store()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&server_addr).cloned())
+    let extra_channels = lock_or_recover(probed_channels_store())
+        .get(&server_addr)
+        .cloned()
         .unwrap_or_default();
 
     let translator = Arc::new(Mutex::new(ConnectionTranslator::with_extra_channels(
@@ -165,20 +205,20 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             let raw = match read_raw_frame(&mut client_reader) {
                 Ok(raw) => raw,
                 Err(e) => {
-                    let state = c2s_translator.lock().ok().map(|tr| tr.state);
+                    let state = lock_or_recover(&c2s_translator).c2s_state;
                     if e.kind() != io::ErrorKind::UnexpectedEof
-                        || matches!(state, Some(ProtocolState::Configuration | ProtocolState::Play))
+                        || matches!(state, ProtocolState::Configuration | ProtocolState::Play)
                     {
                         eprintln!("[nf-bridge] c2s read_raw_frame failed (state={state:?}): {e}");
                     }
                     break;
                 }
             };
-            let threshold = *c2s_compression.lock().unwrap();
+            let threshold = *lock_or_recover(&c2s_compression);
             let (packet_id, payload) = match decode_raw_frame(&raw, threshold) {
                 Ok(frame) => frame,
                 Err(e) => {
-                    let state = c2s_translator.lock().ok().map(|tr| tr.state);
+                    let state = lock_or_recover(&c2s_translator).c2s_state;
                     eprintln!(
                         "[nf-bridge] c2s decode_raw_frame failed (state={state:?}, raw_len={}, threshold={threshold:?}): {e}",
                         raw.len()
@@ -187,36 +227,59 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             };
 
-            let (actions, entered_play, state_after, client_guard) = {
-                let mut tr = c2s_translator.lock().unwrap();
-                let prev = tr.state;
-                let actions = match tr.translate_c2s(packet_id, &payload) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!(
-                            "[nf-bridge] c2s translate_c2s failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
-                            payload.len()
-                        );
-                        break;
+            let step = {
+                let mut tr = lock_or_recover(&c2s_translator);
+                let prev = tr.c2s_state;
+                match tr.translate_c2s(packet_id, &payload) {
+                    Ok(actions) => {
+                        let entered = if prev != ProtocolState::Play
+                            && tr.c2s_state == ProtocolState::Play
+                        {
+                            Some(tr.session.clone())
+                        } else {
+                            None
+                        };
+                        // Acquire `c2s_client_writer` before releasing `tr` when replying directly to
+                        // the client (e.g. `sunrise:payloads` Offer echo) so the S2C thread cannot
+                        // overtake it with a subsequent `FinishConfiguration`.
+                        let guard = if !actions.reply_to_sender.is_empty() {
+                            Some(lock_or_recover(&c2s_client_writer))
+                        } else {
+                            None
+                        };
+                        Ok((actions, entered, tr.c2s_state, guard))
                     }
-                };
-                let entered = if prev != ProtocolState::Play && tr.state == ProtocolState::Play {
-                    Some(tr.session.clone())
-                } else {
-                    None
-                };
-                // Acquire `c2s_client_writer` before releasing `tr` when replying directly to
-                // the client (e.g. `sunrise:payloads` Offer echo) so the S2C thread cannot
-                // overtake it with a subsequent `FinishConfiguration`.
-                let guard = if !actions.reply_to_sender.is_empty() {
-                    Some(c2s_client_writer.lock().unwrap())
-                } else {
-                    None
-                };
-                (actions, entered, tr.state, guard)
+                    Err(e) => Err((prev, e)),
+                }
+            };
+            let (actions, entered_play, state_after, client_guard) = match step {
+                Ok(ok) => ok,
+                Err((prev, e)) => {
+                    eprintln!(
+                        "[nf-bridge] c2s translate_c2s failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
+                        payload.len()
+                    );
+                    if prev == ProtocolState::Play {
+                        continue 'c2s;
+                    }
+                    if let Some((disc_id, disc_payload)) =
+                        encode_error_disconnect(prev, &e.to_string())
+                    {
+                        let thr = *lock_or_recover(&c2s_compression);
+                        {
+                            let mut w = lock_or_recover(&c2s_client_writer);
+                            let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
+                            let _ = w.flush();
+                            let _ = w.shutdown(Shutdown::Write);
+                        }
+                        let _ = lock_or_recover(&c2s_server_writer).shutdown(Shutdown::Both);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    break 'c2s;
+                }
             };
 
-            let current_threshold = *c2s_compression.lock().unwrap();
+            let current_threshold = *lock_or_recover(&c2s_compression);
             if let Some(mut w) = client_guard {
                 for (rep_id, rep_payload) in actions.reply_to_sender {
                     if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
@@ -225,7 +288,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             }
             for (fwd_id, fwd_payload) in actions.forward {
-                let mut w = c2s_server_writer.lock().unwrap();
+                let mut w = lock_or_recover(&c2s_server_writer);
                 if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold) {
                     eprintln!(
                         "[nf-bridge] c2s forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
@@ -234,9 +297,8 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             }
 
-
             if let Some(info) = entered_play {
-                let mut guard = c2s_connected.lock().unwrap();
+                let mut guard = lock_or_recover(&c2s_connected);
                 if guard.is_none() {
                     *guard = Some(info.clone());
                     drop(guard);
@@ -246,8 +308,8 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             }
         }
-        let _ = c2s_server_writer.lock().unwrap().shutdown(Shutdown::Both);
-        let _ = c2s_client_writer.lock().unwrap().shutdown(Shutdown::Both);
+        let _ = lock_or_recover(&c2s_server_writer).shutdown(Shutdown::Both);
+        let _ = lock_or_recover(&c2s_client_writer).shutdown(Shutdown::Both);
     });
 
     // S2C pump on current thread (NeoForge 767 -> Sunrise 777)
@@ -256,20 +318,20 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         let raw = match read_raw_frame(&mut server_reader) {
             Ok(raw) => raw,
             Err(e) => {
-                let state = translator.lock().ok().map(|tr| tr.state);
+                let state = lock_or_recover(&translator).s2c_state;
                 if e.kind() != io::ErrorKind::UnexpectedEof
-                    || matches!(state, Some(ProtocolState::Configuration | ProtocolState::Play))
+                    || matches!(state, ProtocolState::Configuration | ProtocolState::Play)
                 {
                     eprintln!("[nf-bridge] s2c read_raw_frame failed (state={state:?}): {e}");
                 }
                 break;
             }
         };
-        let threshold = *compression.lock().unwrap();
+        let threshold = *lock_or_recover(&compression);
         let (packet_id, payload) = match decode_raw_frame(&raw, threshold) {
             Ok(frame) => frame,
             Err(e) => {
-                let state = translator.lock().ok().map(|tr| tr.state);
+                let state = lock_or_recover(&translator).s2c_state;
                 eprintln!(
                     "[nf-bridge] s2c decode_raw_frame failed (state={state:?}, raw_len={}, threshold={threshold:?}): {e}",
                     raw.len()
@@ -278,51 +340,69 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             }
         };
 
-        let (actions, state_after) = {
-            let mut tr = translator.lock().unwrap();
-            let prev = tr.state;
+        let step = {
+            let mut tr = lock_or_recover(&translator);
+            let prev = tr.s2c_state;
             let Ok(reg) = global_registry().read() else {
                 eprintln!("[nf-bridge] s2c global_registry lock poisoned (state={prev:?})");
                 break;
             };
             match tr.translate_s2c(packet_id, &payload, &reg) {
-                Ok(a) => (a, tr.state),
-                Err(e) => {
-                    eprintln!(
-                        "[nf-bridge] s2c translate_s2c failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
-                        payload.len()
-                    );
-                    break;
+                Ok(a) => Ok((a, tr.s2c_state)),
+                Err(e) => Err((prev, e)),
+            }
+        };
+        let (actions, state_after) = match step {
+            Ok(ok) => ok,
+            Err((prev, e)) => {
+                eprintln!(
+                    "[nf-bridge] s2c translate_s2c failed (state={prev:?}, packet_id=0x{packet_id:02x} ({packet_id}), payload_len={}): {e}",
+                    payload.len()
+                );
+                if prev == ProtocolState::Play {
+                    continue 's2c;
                 }
+                if let Some((disc_id, disc_payload)) = encode_error_disconnect(prev, &e.to_string())
+                {
+                    let thr = *lock_or_recover(&compression);
+                    {
+                        let mut w = lock_or_recover(&client_writer);
+                        let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
+                        let _ = w.flush();
+                        let _ = w.shutdown(Shutdown::Write);
+                    }
+                    let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
+                    thread::sleep(Duration::from_millis(50));
+                }
+                break 's2c;
             }
         };
 
         if !actions.probed_channels.is_empty() {
-            if let Ok(mut store) = probed_channels_store().lock() {
-                let entry = store.entry(server_addr.clone()).or_default();
-                merge_probed_channels(entry, &actions.probed_channels);
-                let (mut sb, mut cb, mut bi) = (0usize, 0usize, 0usize);
-                for ch in entry.iter() {
-                    match ch.flow {
-                        ChannelFlow::Serverbound => sb += 1,
-                        ChannelFlow::Clientbound => cb += 1,
-                        _ => bi += 1,
-                    }
+            let mut store = lock_or_recover(probed_channels_store());
+            let entry = store.entry(server_addr.clone()).or_default();
+            merge_probed_channels(entry, &actions.probed_channels);
+            let (mut sb, mut cb, mut bi) = (0usize, 0usize, 0usize);
+            for ch in entry.iter() {
+                match ch.flow {
+                    ChannelFlow::Serverbound => sb += 1,
+                    ChannelFlow::Clientbound => cb += 1,
+                    _ => bi += 1,
                 }
-                eprintln!(
-                    "[nf-bridge] cached {} probed channel(s) for {} (serverbound={}, clientbound={}, bidirectional={})",
-                    entry.len(),
-                    server_addr,
-                    sb,
-                    cb,
-                    bi
-                );
             }
+            eprintln!(
+                "[nf-bridge] cached {} probed channel(s) for {} (serverbound={}, clientbound={}, bidirectional={})",
+                entry.len(),
+                server_addr,
+                sb,
+                cb,
+                bi
+            );
         }
 
-        let current_threshold = *compression.lock().unwrap();
+        let current_threshold = *lock_or_recover(&compression);
         for (fwd_id, fwd_payload) in actions.forward {
-            let mut w = client_writer.lock().unwrap();
+            let mut w = lock_or_recover(&client_writer);
             if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold) {
                 eprintln!(
                     "[nf-bridge] s2c forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
@@ -331,7 +411,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             }
         }
         for (rep_id, rep_payload) in actions.reply_to_sender {
-            let mut w = server_writer.lock().unwrap();
+            let mut w = lock_or_recover(&server_writer);
             if let Err(e) = write_frame(&mut *w, rep_id, &rep_payload, current_threshold) {
                 eprintln!(
                     "[nf-bridge] s2c reply write_frame failed (state={state_after:?}, packet_id=0x{rep_id:02x} ({rep_id})): {e}"
@@ -341,22 +421,23 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         }
 
         if let Some(new_threshold) = actions.set_compression {
-            *compression.lock().unwrap() = new_threshold;
+            *lock_or_recover(&compression) = new_threshold;
         }
 
         if actions.disconnect_reason.is_some() {
-            if let Ok(mut w) = client_writer.lock() {
+            {
+                let mut w = lock_or_recover(&client_writer);
                 let _ = w.flush();
                 let _ = w.shutdown(Shutdown::Write);
             }
-            let _ = server_writer.lock().unwrap().shutdown(Shutdown::Both);
+            let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
             thread::sleep(Duration::from_millis(50));
             break;
         }
     }
 
-    let _ = client_writer.lock().unwrap().shutdown(Shutdown::Both);
-    let _ = server_writer.lock().unwrap().shutdown(Shutdown::Both);
+    let _ = lock_or_recover(&client_writer).shutdown(Shutdown::Both);
+    let _ = lock_or_recover(&server_writer).shutdown(Shutdown::Both);
     let _ = c2s_handle.join();
     Ok(())
 }
@@ -740,5 +821,56 @@ mod tests {
 
         drop(client);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn lock_or_recover_survives_poisoned_mutex() {
+        let mutex = Arc::new(Mutex::new(42i32));
+        let poisoned = Arc::clone(&mutex);
+        let _ = thread::spawn(move || {
+            let mut guard = poisoned.lock().unwrap();
+            *guard = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_or_recover(&mutex), 99);
+    }
+
+    #[test]
+    fn encode_error_disconnect_formats_login_json_and_config_nbt() {
+        use crate::wire::{read_nbt_value, Reader};
+
+        let (login_id, login_body) =
+            encode_error_disconnect(ProtocolState::Login, "bad \"pkt\" \\ line\nbreak").unwrap();
+        assert_eq!(login_id, crate::translate::login::s2c::DISCONNECT);
+        let mut r = Reader::new(&login_body);
+        let json = r.string(32767).unwrap();
+        assert_eq!(
+            json,
+            r#"{"text":"Bridge translation error: bad \"pkt\" \\ line\nbreak"}"#
+        );
+        assert_eq!(r.remaining(), 0);
+
+        let (cfg_id, cfg_body) =
+            encode_error_disconnect(ProtocolState::Configuration, "bad registry").unwrap();
+        assert_eq!(cfg_id, crate::translate::configuration::s2c_777::DISCONNECT);
+        let mut r = Reader::new(&cfg_body);
+        let val = read_nbt_value(&mut r).unwrap();
+        assert_eq!(
+            val.to_plain_text(),
+            "Bridge translation error: bad registry"
+        );
+        assert_eq!(r.remaining(), 0);
+
+        assert_eq!(encode_error_disconnect(ProtocolState::Play, "ignored"), None);
+        assert_eq!(
+            encode_error_disconnect(ProtocolState::Handshake, "ignored"),
+            None
+        );
+        assert_eq!(
+            encode_error_disconnect(ProtocolState::Status, "ignored"),
+            None
+        );
     }
 }
