@@ -1,0 +1,3 @@
+{
+  "install": "export DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 && (command -v codegraph >/dev/null 2>&1 || npm install -g @colbymchenry/codegraph) && (codegraph telemetry off || true) && ([ -d .codegraph ] && codegraph sync || codegraph init)"
+}

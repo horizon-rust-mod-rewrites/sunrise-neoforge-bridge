@@ -3,3 +3,5 @@
 /examples/*/target
 /examples/*/.sunrise
 *.smod
+/.codegraph/
+/.codegraph-wsl/
