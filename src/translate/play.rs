@@ -57,7 +57,7 @@ pub mod s2c_767 {
     pub const SET_ENTITY_MOTION: i32 = 0x5A;
     pub const SET_EXPERIENCE: i32 = 0x5C;
     pub const SET_HEALTH: i32 = 0x5D;
-    pub const SET_SIMULATION_DISTANCE: i32 = 0x63;
+    pub const SET_SIMULATION_DISTANCE: i32 = 0x62;
     pub const SET_TIME: i32 = 0x64;
     pub const START_CONFIGURATION: i32 = 0x69;
     pub const SYSTEM_CHAT: i32 = 0x6C;
@@ -1235,8 +1235,8 @@ fn translate_teleport_entity_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
     let x = r.f64()?;
     let y = r.f64()?;
     let z = r.f64()?;
-    let yaw = r.u8()?;
-    let pitch = r.u8()?;
+    let yaw = r.i8()?;
+    let pitch = r.i8()?;
     let on_ground = r.bool()?;
 
     let mut w = Writer::with_capacity(64);
@@ -1856,5 +1856,39 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn teleport_entity_keeps_the_sign_of_the_angles() {
+        let mut w = Writer::new();
+        w.varint(5);
+        w.f64(1.0);
+        w.f64(2.0);
+        w.f64(3.0);
+        w.i8(-64); // yaw -90
+        w.i8(-32); // pitch -45, looking up
+        w.bool(true);
+        let out = translate_teleport_entity_767_to_777(&w.data).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.f64().unwrap(), 1.0);
+        assert_eq!(r.f64().unwrap(), 2.0);
+        assert_eq!(r.f64().unwrap(), 3.0);
+        r.bytes(24).unwrap(); // movement
+        assert_eq!(r.f32().unwrap(), -90.0);
+        assert_eq!(r.f32().unwrap(), -45.0);
+        assert_eq!(r.i32().unwrap(), 0);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn simulation_distance_is_0x62_and_a_subtitle_is_not_sent_as_one() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        let distance = translate_s2c(&mut ctx, 0x62, &[10], &reg).unwrap();
+        assert_eq!(distance.forward, vec![(s2c_777::SET_SIMULATION_DISTANCE, vec![10])]);
+        let subtitle = translate_s2c(&mut ctx, 0x63, &[8, 0, 1, b'a'], &reg).unwrap();
+        assert!(subtitle.forward.is_empty());
     }
 }
