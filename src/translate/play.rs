@@ -57,6 +57,7 @@ pub mod s2c_767 {
     pub const SET_ENTITY_MOTION: i32 = 0x5A;
     pub const SET_EXPERIENCE: i32 = 0x5C;
     pub const SET_HEALTH: i32 = 0x5D;
+    pub const SET_PASSENGERS: i32 = 0x5F;
     pub const SET_SIMULATION_DISTANCE: i32 = 0x63;
     pub const SET_TIME: i32 = 0x64;
     pub const START_CONFIGURATION: i32 = 0x69;
@@ -114,6 +115,7 @@ pub mod s2c_777 {
     pub const SET_EXPERIENCE: i32 = 105;
     pub const SET_HEALTH: i32 = 106;
     pub const SET_HELD_SLOT: i32 = 107;
+    pub const SET_PASSENGERS: i32 = 109;
     pub const SET_SIMULATION_DISTANCE: i32 = 113;
     pub const SET_TIME: i32 = 115;
     pub const START_CONFIGURATION: i32 = 120;
@@ -685,6 +687,11 @@ pub fn translate_s2c(
         )),
         s2c_767::HURT_ANIMATION => Ok(TranslationActions::forward_one(
             s2c_777::HURT_ANIMATION,
+            payload.to_vec(),
+        )),
+        // Both protocols: vehicle VarInt, then a list of passenger VarInts.
+        s2c_767::SET_PASSENGERS => Ok(TranslationActions::forward_one(
+            s2c_777::SET_PASSENGERS,
             payload.to_vec(),
         )),
         s2c_767::SET_CAMERA => Ok(TranslationActions::forward_one(
@@ -1856,5 +1863,21 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), 3);
         assert_eq!(r.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn set_passengers_keeps_its_body() {
+        let registry = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".to_string(),
+            port: 25565,
+        });
+        let mut w = Writer::new();
+        w.varint(300); // vehicle
+        w.varint(2); // passengers
+        w.varint(7);
+        w.varint(1000);
+        let actions = translate_s2c(&mut ctx, 0x5F, &w.data, &registry).unwrap();
+        assert_eq!(actions.forward, vec![(109, w.data)]);
     }
 }
