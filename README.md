@@ -146,6 +146,7 @@ Both take a 1.21.1 (767) packet ID and an `Fn(&SessionInfo, &[u8]) -> Option<Vec
 
 ### Content Mappers (Namespace-Scoped)
 - `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`)
+- `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Without it a block counts as one state, and the names of the modded blocks after it are wrong if it has more.
 - `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`)
 - `register_entity_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`)
 

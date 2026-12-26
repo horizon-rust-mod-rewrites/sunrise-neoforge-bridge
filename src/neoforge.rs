@@ -234,7 +234,7 @@ impl NeoForgeNegotiator {
                 replies: Vec::new(),
             }),
             CHANNEL_NEOFORGE_REGISTRY_SNAPSHOT => {
-                if let Err(e) = parse_frozen_registry_snapshot(body, remap) {
+                if let Err(e) = parse_frozen_registry_snapshot(body, remap, registry) {
                     eprintln!(
                         "[nf-bridge] failed to parse neoforge:frozen_registry snapshot: {e}"
                     );
@@ -478,7 +478,11 @@ pub fn decode_setup_failed_summary(bytes: &[u8]) -> WireResult<String> {
 /// - `registry_name: ResourceLocation (String)`
 /// - `ids: Map<VarInt, ResourceLocation>`
 /// - `aliases: Map<ResourceLocation, ResourceLocation>` (ignored here)
-pub fn parse_frozen_registry_snapshot(bytes: &[u8], remap: &mut RemapTable) -> WireResult<()> {
+pub fn parse_frozen_registry_snapshot(
+    bytes: &[u8],
+    remap: &mut RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
     let mut r = Reader::new(bytes);
     let registry_name = r.string(256)?;
     let id_count = r.count(262_144)?;
@@ -506,7 +510,7 @@ pub fn parse_frozen_registry_snapshot(bytes: &[u8], remap: &mut RemapTable) -> W
         }
     }
     if registry_name == "minecraft:block" {
-        remap.rebuild_block_states_from_registry();
+        remap.rebuild_block_states_from_registry(registry);
     }
     if r.remaining() > 0 {
         let alias_count = r.count(262_144)?;
@@ -679,6 +683,7 @@ mod tests {
             "create".into(),
             Arc::new(|name| (name == "create:cogwheel").then_some(500)),
         );
+        reg.register_block_state_counter("create".into(), Arc::new(|_| Some(2)));
 
         // Block snapshot: (VarInt, ResourceLocation) entries + trailing alias map.
         let mut block_snap = Writer::new();
@@ -694,11 +699,16 @@ mod tests {
         block_snap.varint(1);
         block_snap.string("create:old_cog");
         block_snap.string("create:cogwheel");
-        parse_frozen_registry_snapshot(&block_snap.data, &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&block_snap.data, &mut remap, &reg).unwrap();
 
         assert_eq!(remap.block_registry_name(1_060), Some("create:cogwheel"));
         assert_eq!(
             remap.remap_block_state(crate::remap::VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1, &reg),
+            500
+        );
+        // Its second state, which the registered counter told about.
+        assert_eq!(
+            remap.remap_block_state(crate::remap::VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 2, &reg),
             500
         );
 
@@ -711,7 +721,7 @@ mod tests {
         item_snap.varint(1);
         item_snap.string("minecraft:old_diamond");
         item_snap.string("minecraft:diamond");
-        parse_frozen_registry_snapshot(&item_snap.data, &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&item_snap.data, &mut remap, &reg).unwrap();
         assert_eq!(remap.remap_item(557, &reg), 1_012);
 
         // Secondary registries.
@@ -724,14 +734,14 @@ mod tests {
             w.varint(0);
             w.data
         };
-        parse_frozen_registry_snapshot(&write_single("minecraft:fluid", 10, "minecraft:lava"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:mob_effect", 40, "minecraft:poison"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:attribute", 50, "minecraft:generic.max_health"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:menu", 60, "minecraft:furnace"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:particle_type", 70, "minecraft:flame"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:sound_event", 80, "create:steam"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:block_entity_type", 90, "minecraft:bed"), &mut remap).unwrap();
-        parse_frozen_registry_snapshot(&write_single("minecraft:potion", 100, "minecraft:healing"), &mut remap).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:fluid", 10, "minecraft:lava"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:mob_effect", 40, "minecraft:poison"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:attribute", 50, "minecraft:generic.max_health"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:menu", 60, "minecraft:furnace"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:particle_type", 70, "minecraft:flame"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:sound_event", 80, "create:steam"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:block_entity_type", 90, "minecraft:bed"), &mut remap, &reg).unwrap();
+        parse_frozen_registry_snapshot(&write_single("minecraft:potion", 100, "minecraft:healing"), &mut remap, &reg).unwrap();
 
         assert_eq!(remap.remap_fluid(10), 4);
         assert_eq!(remap.remap_mob_effect(40), 18);

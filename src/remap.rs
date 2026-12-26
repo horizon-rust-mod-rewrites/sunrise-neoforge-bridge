@@ -12,7 +12,7 @@
 //!   block *state* IDs (`0..=26_683` for vanilla, `26_684+` for modded) so modded block
 //!   registry IDs never collide with vanilla block state IDs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::api::BridgeRegistry;
 pub use crate::vanilla_map::{
@@ -27,15 +27,22 @@ use crate::vanilla_registries;
 /// Highest vanilla `1.21.1` (`767`) `minecraft:block_entity_type` protocol ID (`44` entries: `0..=43`).
 const VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID: i32 = 43;
 
+/// The consecutive block states of one modded block.
+#[derive(Debug, Clone)]
+struct ModdedBlockStates {
+    resource_id: String,
+    count: u32,
+}
+
 /// Per-connection registry ID table populated from NeoForge `neoforge:frozen_registry` snapshots.
 #[derive(Debug, Default, Clone)]
 pub struct RemapTable {
     /// Block *registry* IDs (`minecraft:block`, e.g. `0..~1,060` vanilla, `1,061+` modded).
     /// Never queried with block *state* IDs.
     block_registry_ids: HashMap<u32, String>,
-    /// Explicit block *state* ID -> `"namespace:path"` mappings for modded block states
+    /// First block *state* ID -> the modded block that has it and the states after it
     /// (`> VANILLA_1_21_1_MAX_BLOCK_STATE_ID`).
-    block_state_ids: HashMap<u32, String>,
+    block_state_ids: BTreeMap<u32, ModdedBlockStates>,
     /// Shifted vanilla `767` block state ID -> default vanilla `767` block state ID.
     shifted_vanilla_block_states: HashMap<u32, u32>,
     item_ids: HashMap<i32, String>,
@@ -70,7 +77,9 @@ impl RemapTable {
     /// Record an explicit block *state* numeric ID -> `"namespace:path"` mapping.
     #[allow(dead_code)]
     pub fn record_block_state(&mut self, state_id: u32, resource_id: String) {
-        self.block_state_ids.insert(state_id, resource_id);
+        let count = 1;
+        self.block_state_ids
+            .insert(state_id, ModdedBlockStates { resource_id, count });
     }
 
     /// Record an item numeric ID -> `"namespace:path"` mapping.
@@ -130,8 +139,9 @@ impl RemapTable {
     /// - Tracks shifted vanilla block state ranges in `shifted_vanilla_block_states` without
     ///   colliding modded blocks into vanilla `0..=VANILLA_1_21_1_MAX_BLOCK_STATE_ID`.
     /// - Places modded blocks strictly above `VANILLA_1_21_1_MAX_BLOCK_STATE_ID` (advancing by
-    ///   `1` since exact modded state counts are not carried in `neoforge:frozen_registry`).
-    pub fn rebuild_block_states_from_registry(&mut self) {
+    ///   the count from [`crate::api::register_block_state_counter`], or by `1` without one, since
+    ///   exact modded state counts are not carried in `neoforge:frozen_registry`).
+    pub fn rebuild_block_states_from_registry(&mut self, registry: &BridgeRegistry) {
         if self.block_registry_ids.is_empty() {
             return;
         }
@@ -163,12 +173,25 @@ impl RemapTable {
                     cursor = cursor.saturating_add(1);
                 }
             } else {
+                let count = registry.count_block_states(&name).unwrap_or(1).max(1);
                 let modded_state = cursor.max(next_modded);
-                self.block_state_ids.insert(modded_state, name);
-                next_modded = modded_state.saturating_add(1);
-                cursor = cursor.saturating_add(1);
+                next_modded = modded_state.saturating_add(count);
+                cursor = cursor.saturating_add(count);
+                self.block_state_ids.insert(
+                    modded_state,
+                    ModdedBlockStates {
+                        resource_id: name,
+                        count,
+                    },
+                );
             }
         }
+    }
+
+    /// The modded block that a block state belongs to.
+    fn modded_block_of_state(&self, state_id: u32) -> Option<&str> {
+        let (first, block) = self.block_state_ids.range(..=state_id).next_back()?;
+        (state_id - first < block.count).then_some(block.resource_id.as_str())
     }
 
     /// Resolve a NeoForge 767 block state ID to a Sunrise 777 block state ID.
@@ -189,7 +212,7 @@ impl RemapTable {
         if state_id <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
             return map_vanilla_block_state_767_to_777(state_id).unwrap_or(state_id);
         }
-        if let Some(res_id) = self.block_state_ids.get(&state_id) {
+        if let Some(res_id) = self.modded_block_of_state(state_id) {
             if !is_vanilla_id(res_id) {
                 if let Some(mapped) = registry.map_block(res_id) {
                     return mapped;
@@ -571,7 +594,7 @@ mod tests {
         table.record_block_registry(1, "minecraft:stone".into()); // default state 1 (count 1)
         table.record_block_registry(1_060, "create:cogwheel".into());
         table.record_block_registry(1_061, "create:shaft".into());
-        table.rebuild_block_states_from_registry();
+        table.rebuild_block_states_from_registry(&BridgeRegistry::new());
 
         let mut reg = BridgeRegistry::new();
         reg.register_block_mapper(
@@ -606,6 +629,58 @@ mod tests {
         // Adding a second modded namespace disables single-namespace routing.
         table.record_block_registry(1_062, "mekanism:steel_casing".into());
         assert_eq!(table.remap_block_state(30_000, &reg), 17_013);
+    }
+
+    #[test]
+    fn counted_block_states_keep_the_names_of_later_blocks_right() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_counter(
+            "create".into(),
+            Arc::new(|id| match id {
+                "create:shaft" => Some(6),
+                "create:cogwheel" => Some(0), // no block has none, so it is taken as 1
+                _ => None,
+            }),
+        );
+        reg.register_block_mapper(
+            "create".into(),
+            Arc::new(|id| match id {
+                "create:shaft" => Some(500),
+                "create:cogwheel" => Some(501),
+                "create:andesite_casing" => Some(502),
+                _ => None,
+            }),
+        );
+        reg.register_fallback_block_mapper(Arc::new(|_| Some(17_013)));
+
+        let mut table = RemapTable::new();
+        table.record_block_registry(1_060, "create:shaft".into());
+        table.record_block_registry(1_061, "create:cogwheel".into());
+        table.record_block_registry(1_062, "create:andesite_casing".into()); // not counted
+        table.record_block_registry(1_063, "mekanism:steel_casing".into());
+        table.rebuild_block_states_from_registry(&reg);
+
+        let first = VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1;
+        let mapped: Vec<u32> = (first..first + 10)
+            .map(|state| table.remap_block_state(state, &reg))
+            .collect();
+        assert_eq!(
+            mapped,
+            [500, 500, 500, 500, 500, 500, 501, 502, 17_013, 17_013]
+        );
+    }
+
+    #[test]
+    fn counted_modded_states_shift_the_vanilla_blocks_after_them() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_counter("create".into(), Arc::new(|_| Some(6)));
+
+        let mut table = RemapTable::new();
+        table.record_block_registry(0, "create:shaft".into());
+        table.record_block_registry(1, "minecraft:dandelion".into()); // 767 state 2075 (count 1)
+        table.rebuild_block_states_from_registry(&reg);
+
+        assert_eq!(table.remap_block_state(6, &reg), 3_813);
     }
 
     #[test]
