@@ -174,6 +174,7 @@ pub type PayloadHandler =
     Arc<dyn Fn(&SessionInfo, &[u8], &mut PayloadReply) -> PayloadAction + Send + Sync + 'static>;
 pub type PacketFilter = Arc<dyn Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static>;
 pub type BlockMapper = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync + 'static>;
+pub type BlockStateCounter = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync + 'static>;
 pub type ItemMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
 pub type EntityMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
 pub type ChannelProbeProvider =
@@ -196,6 +197,7 @@ pub(crate) struct BridgeRegistry {
     clientbound_filters: BTreeMap<i32, Vec<PacketFilter>>,
     serverbound_filters: BTreeMap<i32, Vec<PacketFilter>>,
     block_mappers: BTreeMap<String, Vec<BlockMapper>>,
+    block_state_counters: BTreeMap<String, Vec<BlockStateCounter>>,
     item_mappers: BTreeMap<String, Vec<ItemMapper>>,
     entity_mappers: BTreeMap<String, Vec<EntityMapper>>,
     fallback_block_mappers: Vec<BlockMapper>,
@@ -255,6 +257,17 @@ impl BridgeRegistry {
             .entry(namespace)
             .or_default()
             .push(mapper);
+    }
+
+    pub(crate) fn register_block_state_counter(
+        &mut self,
+        namespace: String,
+        counter: BlockStateCounter,
+    ) {
+        self.block_state_counters
+            .entry(namespace)
+            .or_default()
+            .push(counter);
     }
 
     pub(crate) fn register_item_mapper(&mut self, namespace: String, mapper: ItemMapper) {
@@ -354,6 +367,16 @@ impl BridgeRegistry {
             }
         }
         None
+    }
+
+    /// How many block states a modded block (`"namespace:path"`) has on the server, from the
+    /// first counter of its namespace that knows the block.
+    pub(crate) fn count_block_states(&self, resource_id: &str) -> Option<u32> {
+        let (ns, _) = resource_id.split_once(':')?;
+        self.block_state_counters
+            .get(ns)?
+            .iter()
+            .find_map(|counter| counter(resource_id))
     }
 
     /// Resolve a modded item identifier (`"namespace:path"`) through namespace-specific
@@ -513,6 +536,21 @@ where
     }
 }
 
+/// Register a namespace-scoped block state counter (`"namespace:block"` -> number of block states
+/// the block has on the 1.21.1 server, the product of the sizes of its properties).
+///
+/// NeoForge numbers block states block by block in registry order, but only sends the names of the
+/// blocks. A block that no counter knows is taken to have one state. If it has more, the names of
+/// all modded blocks after it are wrong, so count every block of the namespace.
+pub fn register_block_state_counter<F>(namespace: impl Into<String>, counter: F)
+where
+    F: Fn(&str) -> Option<u32> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_block_state_counter(namespace.into(), Arc::new(counter));
+    }
+}
+
 /// Register a namespace-scoped item mapper (`"namespace:item"` -> Sunrise 26.3 item ID).
 pub fn register_item_mapper<F>(namespace: impl Into<String>, mapper: F)
 where
@@ -619,6 +657,21 @@ mod tests {
         assert_eq!(reg.map_block("create:unknown_part"), Some(9999));
         // Unknown namespace falls through to fallback mapper.
         assert_eq!(reg.map_block("mekanism:pipe"), Some(9999));
+    }
+
+    #[test]
+    fn block_state_counters_are_asked_only_for_their_namespace() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_counter(
+            "create".to_owned(),
+            Arc::new(|id| (id == "create:shaft").then_some(6)),
+        );
+        reg.register_block_state_counter("create".to_owned(), Arc::new(|_| Some(2)));
+
+        assert_eq!(reg.count_block_states("create:shaft"), Some(6));
+        // The first counter does not know this one, so the second is asked.
+        assert_eq!(reg.count_block_states("create:cogwheel"), Some(2));
+        assert_eq!(reg.count_block_states("mekanism:pipe"), None);
     }
 
     #[test]
