@@ -73,6 +73,8 @@ pub struct RemapTable {
     block_state_ids: BTreeMap<u32, ModdedBlockStates>,
     /// Shifted vanilla `767` block state ID -> default vanilla `767` block state ID.
     shifted_vanilla_block_states: HashMap<u32, u32>,
+    /// Lowest block state cursor where vanilla IDs shifted or reconstruction halted.
+    first_shift_or_halt_cursor: Option<u32>,
     item_ids: HashMap<i32, String>,
     entity_ids: HashMap<i32, String>,
     fluid_ids: HashMap<i32, String>,
@@ -279,6 +281,7 @@ impl RemapTable {
         }
         self.block_state_ids.clear();
         self.shifted_vanilla_block_states.clear();
+        self.first_shift_or_halt_cursor = None;
 
         let mut entries: Vec<(u32, String)> = self
             .block_registry_ids
@@ -294,7 +297,8 @@ impl RemapTable {
                 if let Some((default_start, state_count)) =
                     vanilla_registries::vanilla_block_state_info_767(name)
                 {
-                    if cursor != default_start {
+                    if cursor != default_start || self.first_shift_or_halt_cursor.is_some() {
+                        self.first_shift_or_halt_cursor.get_or_insert(cursor);
                         for offset in 0..state_count {
                             self.shifted_vanilla_block_states
                                 .insert(cursor.saturating_add(offset), default_start + offset);
@@ -302,6 +306,7 @@ impl RemapTable {
                     }
                     cursor = cursor.saturating_add(state_count);
                 } else {
+                    self.first_shift_or_halt_cursor.get_or_insert(cursor);
                     diag::warn_once(
                         "block_state_cursor",
                         name,
@@ -313,6 +318,9 @@ impl RemapTable {
                 }
             } else if let Some(raw_count) = registry.count_block_states(name) {
                 let count = raw_count.max(1);
+                if cursor <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
+                    self.first_shift_or_halt_cursor.get_or_insert(cursor);
+                }
                 let modded_state = cursor.max(next_modded);
                 next_modded = modded_state.saturating_add(count);
                 cursor = cursor.saturating_add(count);
@@ -324,6 +332,7 @@ impl RemapTable {
                     },
                 );
             } else {
+                self.first_shift_or_halt_cursor.get_or_insert(cursor);
                 let vanilla_follows = entries[idx + 1..].iter().any(|(_, n)| is_vanilla_id(n));
                 if !vanilla_follows {
                     // Preserve the exact first state ID of the first uncounted trailing modded block
@@ -347,6 +356,25 @@ impl RemapTable {
                 break;
             }
         }
+    }
+
+    /// Resolve a raw server `767` block state ID to its block resource name, accounting
+    /// for shifted vanilla states and reconstructed modded block state ranges.
+    pub fn block_resource_name_from_state(&self, state_id: u32) -> Option<String> {
+        if let Some(&default_767) = self.shifted_vanilla_block_states.get(&state_id) {
+            return vanilla_registries::vanilla_block_name_from_state_767(default_767)
+                .map(str::to_owned);
+        }
+        if let Some((res_id, _, _)) = self.modded_block_of_state(state_id) {
+            return Some(res_id.to_owned());
+        }
+        if self
+            .first_shift_or_halt_cursor
+            .is_some_and(|limit| state_id >= limit)
+        {
+            return None;
+        }
+        vanilla_registries::vanilla_block_name_from_state_767(state_id).map(str::to_owned)
     }
 
     /// The modded block that a block state belongs to, with `(resource_id, offset, count)`.
@@ -723,6 +751,18 @@ impl RemapTable {
         )
     }
 
+    /// Resolve a NeoForge `767` particle type ID to its canonical static `777` ID
+    /// (ignoring runtime `registries.json` overrides) for option schema dispatch.
+    pub fn canonical_particle_777(&self, particle_id: i32) -> Option<i32> {
+        if let Some(res_id) = self.particle_ids.get(&particle_id) {
+            if !is_vanilla_id(res_id) {
+                return None;
+            }
+            return vanilla_registries::static_vanilla_particle_name_to_777(res_id);
+        }
+        vanilla_registries::static_map_vanilla_particle_767_to_777(particle_id)
+    }
+
     /// Resolve the resource name of a NeoForge 767 particle type ID, preferring the frozen registry.
     pub fn particle_resource_name(&self, particle_id: i32) -> Option<String> {
         if let Some(name) = self.particle_ids.get(&particle_id) {
@@ -824,13 +864,13 @@ impl RemapTable {
     }
 
     /// Resolve a NeoForge 767 `minecraft:command_argument_type` ID to its Sunrise 777 ID
-    /// (explicitly mapping `minecraft:color` -> `16` `minecraft:team_color`).
+    /// (explicitly mapping `minecraft:color` -> `minecraft:team_color`).
     pub fn remap_command_arg(&self, arg_id: i32) -> Option<i32> {
         if let Some(res_id) = self.command_argument_type_ids.get(&arg_id) {
             return vanilla_registries::vanilla_command_arg_name_to_777(res_id);
         }
         if arg_id == 16 {
-            return Some(16);
+            return vanilla_registries::vanilla_command_arg_name_to_777("minecraft:team_color");
         }
         vanilla_registries::map_vanilla_command_arg_767_to_777(arg_id)
     }

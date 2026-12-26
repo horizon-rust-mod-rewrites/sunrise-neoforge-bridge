@@ -1118,24 +1118,44 @@ impl BridgeRegistry {
         None
     }
 
+    pub(crate) fn connect_hooks(&self) -> Vec<SessionHook> {
+        self.session_connect_hooks.clone()
+    }
+
+    pub(crate) fn disconnect_hooks(&self) -> Vec<SessionHook> {
+        self.session_disconnect_hooks.clone()
+    }
+
+    pub(crate) fn respawn_hooks(&self) -> Vec<SessionHook> {
+        self.session_respawn_hooks.clone()
+    }
+
+    pub(crate) fn start_configuration_hooks(&self) -> Vec<SessionHook> {
+        self.session_reconfigure_hooks.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn fire_on_connect(&self, session: &SessionInfo) {
         for hook in &self.session_connect_hooks {
             hook(session);
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fire_on_disconnect(&self, session: &SessionInfo) {
         for hook in &self.session_disconnect_hooks {
             hook(session);
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fire_on_respawn(&self, session: &SessionInfo) {
         for hook in &self.session_respawn_hooks {
             hook(session);
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fire_on_start_configuration(&self, session: &SessionInfo) {
         for hook in &self.session_reconfigure_hooks {
             hook(session);
@@ -1217,6 +1237,9 @@ where
 /// also sees fields that a mod on the server added. Return `Some` to replace the payload (still in
 /// the 767 format) or `None` to leave it. Filters run on the connection's network thread, in
 /// registration order, and must not register anything themselves.
+///
+/// Phase-control `START_CONFIGURATION` packets bypass filters and cannot be dropped, altered, or
+/// synthesized by filters on other packet IDs.
 pub fn register_clientbound_play_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
@@ -1229,7 +1252,9 @@ where
 /// Register a 1-to-many filter for one clientbound vanilla Play packet (`767` ID).
 ///
 /// Returning [`FilterAction::Replace`] can emit zero, one, or more packets to translate and
-/// optional C2S `replies` sent back to the server.
+/// optional C2S `replies` sent back to the server. Phase-control `START_CONFIGURATION` packets
+/// bypass filters and cannot be dropped or synthesized; server-received `RESPAWN` still fires
+/// respawn hooks even if dropped, while filter-synthesized `RESPAWN` packets do not.
 pub fn register_clientbound_play_packet_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> FilterAction + Send + Sync + 'static,
@@ -1242,7 +1267,8 @@ where
 /// Register a filter for one serverbound vanilla Play packet, by its 1.21.1 (767) packet ID.
 ///
 /// The filter sees the 767 payload after the bridge has translated it, just before it is sent.
-/// Otherwise it works like [`register_clientbound_play_filter`].
+/// Phase-control `CONFIGURATION_ACKNOWLEDGED` packets bypass filters so the client/server
+/// state transition stays synchronized. Otherwise it works like [`register_clientbound_play_filter`].
 pub fn register_serverbound_play_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
@@ -1253,6 +1279,9 @@ where
 }
 
 /// Register a 1-to-many filter for one serverbound vanilla Play packet (`767` ID).
+///
+/// Phase-control `CONFIGURATION_ACKNOWLEDGED` packets bypass filters so the client/server
+/// state transition stays synchronized.
 pub fn register_serverbound_play_packet_filter<F>(packet_id: i32, filter: F)
 where
     F: Fn(&SessionInfo, &[u8]) -> FilterAction + Send + Sync + 'static,
@@ -1503,7 +1532,11 @@ where
     }
 }
 
-/// Register a callback fired whenever the server sends Play `RESPAWN`.
+/// Register a callback fired whenever the server sends Play `RESPAWN` (after translation
+/// succeeds), even if a clientbound filter drops the packet. It does not fire for synthetic
+/// `RESPAWN` packets emitted by a filter on another packet ID.
+///
+/// Invoked outside the registry and translator locks, so callbacks may safely call `register_*`.
 pub fn register_session_respawn_hook<F>(hook: F)
 where
     F: Fn(&SessionInfo) + Send + Sync + 'static,
@@ -1514,6 +1547,8 @@ where
 }
 
 /// Register a callback fired whenever the server sends Play `START_CONFIGURATION` (reconfigure).
+///
+/// Invoked outside the registry and translator locks, so callbacks may safely call `register_*`.
 pub fn register_session_reconfigure_hook<F>(hook: F)
 where
     F: Fn(&SessionInfo) + Send + Sync + 'static,
@@ -1525,6 +1560,8 @@ where
 
 /// Register a bundle of optional session lifecycle hooks (`on_connect`, `on_disconnect`,
 /// `on_respawn`, `on_start_configuration`).
+///
+/// All lifecycle callbacks run outside the registry and translator locks.
 pub fn register_session_lifecycle_hooks(hooks: SessionLifecycleHooks) {
     if let Ok(mut guard) = global_registry().write() {
         guard.register_session_lifecycle_hooks(hooks);
@@ -1545,6 +1582,9 @@ where
 /// Load a Sunrise prepared `registries.json` file (or directory containing `registries.json`),
 /// check every known built-in registry for ID drift against the compiled static tables, log any
 /// discrepancies, and install runtime overrides so `777` wire IDs follow the loaded snapshot.
+///
+/// Must be called at startup or while no bridged sessions are active; returns `Err` if called
+/// while any session is active.
 pub fn load_sunrise_registries_json(path: &Path) -> Result<RegistrySyncReport, String> {
     let file_path = if path.is_dir() {
         path.join("registries.json")
@@ -1558,6 +1598,9 @@ pub fn load_sunrise_registries_json(path: &Path) -> Result<RegistrySyncReport, S
 
 /// Parse a Sunrise prepared `registries.json` document from a string, verify against compiled
 /// static `777` tables, log any drift, and install runtime `777` ID overrides.
+///
+/// Must be called at startup or while no bridged sessions are active; returns `Err` if called
+/// while any session is active.
 pub fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyncReport, String> {
     crate::vanilla_registries::load_sunrise_registries_json_str(json)
 }

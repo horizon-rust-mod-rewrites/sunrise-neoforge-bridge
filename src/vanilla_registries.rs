@@ -23,8 +23,8 @@
 //!   `minecraft:item.goat_horn.play`
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::api::RegistrySyncReport;
 
@@ -56,6 +56,19 @@ fn strip_minecraft_prefix(name: &str) -> Option<&str> {
             Some(path)
         } else {
             None
+        }
+    } else {
+        Some(name)
+    }
+}
+
+#[inline]
+fn normalize_command_arg_key(name: &str) -> Option<&str> {
+    if let Some((ns, path)) = name.split_once(':') {
+        match ns {
+            "" | "minecraft" => Some(path),
+            "brigadier" => Some(name),
+            _ => None,
         }
     } else {
         Some(name)
@@ -2100,7 +2113,7 @@ pub fn vanilla_item_767_name(item_id: i32) -> Option<&'static str> {
 #[inline]
 pub fn map_vanilla_item_777_to_767(item_id_777: i32) -> Option<i32> {
     if let Some(mapped) = runtime_item_777_to_767(item_id_777) {
-        return Some(mapped);
+        return mapped;
     }
     lookup_run_i32(ITEM_RUNS_777_TO_767, item_id_777)
 }
@@ -2363,7 +2376,7 @@ pub fn map_vanilla_mob_effect_767_to_777(effect_id: i32) -> Option<i32> {
 #[inline]
 pub fn map_vanilla_mob_effect_777_to_767(effect_id_777: i32) -> Option<i32> {
     if let Some(mapped) = runtime_mob_effect_777_to_767(effect_id_777) {
-        return Some(mapped);
+        return mapped;
     }
     lookup_run_i32(MOB_EFFECT_RUNS_777_TO_767, effect_id_777)
 }
@@ -2653,6 +2666,16 @@ pub fn vanilla_particle_name_to_777(name: &str) -> Option<i32> {
     if let Some(id) = runtime_name_to_777("particle_type", path) {
         return Some(id);
     }
+    lookup_name_i32(PARTICLE_NAME_TO_777, name)
+}
+
+#[inline]
+pub fn static_map_vanilla_particle_767_to_777(particle_id: i32) -> Option<i32> {
+    lookup_run_i32(PARTICLE_RUNS_767_TO_777, particle_id)
+}
+
+#[inline]
+pub fn static_vanilla_particle_name_to_777(name: &str) -> Option<i32> {
     lookup_name_i32(PARTICLE_NAME_TO_777, name)
 }
 
@@ -4342,20 +4365,21 @@ pub fn vanilla_command_arg_name_to_767(name: &str) -> Option<i32> {
 
 #[allow(dead_code)]
 pub fn vanilla_command_arg_name_to_777(name: &str) -> Option<i32> {
-    if let Some(path) = strip_minecraft_prefix(name) {
-        let target_path = if path == "color" { "team_color" } else { path };
-        if let Some(id) = runtime_name_to_777("command_argument_type", target_path) {
-            return Some(id);
-        }
-        if target_path == "team_color" {
-            return Some(16);
-        }
+    let key = normalize_command_arg_key(name)?;
+    let target_key = if key == "color" { "team_color" } else { key };
+    if let Some(id) = runtime_name_to_777("command_argument_type", target_key) {
+        return Some(id);
+    }
+    if target_key == "team_color" {
+        return Some(runtime_remap_static_777("command_argument_type", 16));
     }
     let id_767 = vanilla_command_arg_name_to_767(name)?;
-    if id_767 == 16 {
-        return Some(16);
-    }
-    lookup_run_i32(COMMAND_ARG_RUNS_767_TO_777, id_767)
+    let static_777 = if id_767 == 16 {
+        16
+    } else {
+        lookup_run_i32(COMMAND_ARG_RUNS_767_TO_777, id_767)?
+    };
+    Some(runtime_remap_static_777("command_argument_type", static_777))
 }
 
 // ---------------------------------------------------------------------------
@@ -6509,69 +6533,120 @@ pub fn is_fluid_bearing_block_state_777(state_id: u32) -> bool {
 struct RuntimeRegistries777 {
     by_registry: HashMap<String, HashMap<String, i32>>,
     static_777_to_runtime: HashMap<String, HashMap<i32, i32>>,
-    item_777_to_767: HashMap<i32, i32>,
-    mob_effect_777_to_767: HashMap<i32, i32>,
+    item_777_to_767: HashMap<i32, Option<i32>>,
+    mob_effect_777_to_767: HashMap<i32, Option<i32>>,
 }
 
 static HAS_RUNTIME_REGISTRIES: AtomicBool = AtomicBool::new(false);
-static RUNTIME_REGISTRIES: RwLock<Option<RuntimeRegistries777>> = RwLock::new(None);
+static RUNTIME_REGISTRIES: RwLock<Option<Arc<RuntimeRegistries777>>> = RwLock::new(None);
+static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
-pub(crate) static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static TEST_RUNTIME_REGISTRIES: std::cell::RefCell<Option<Arc<RuntimeRegistries777>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_ACTIVE_SESSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-#[cfg(test)]
-pub(crate) fn clear_runtime_registries_for_test() {
-    HAS_RUNTIME_REGISTRIES.store(false, Ordering::Release);
-    if let Ok(mut guard) = RUNTIME_REGISTRIES.write() {
-        *guard = None;
+/// RAII guard tracking an active bridged session so runtime registry replacement
+/// cannot swap global ID mappings underneath live connections.
+pub(crate) struct ActiveSessionGuard;
+
+pub(crate) fn enter_active_session() -> ActiveSessionGuard {
+    // Synchronize with any in-flight `RUNTIME_REGISTRIES.write()` check before incrementing.
+    let _guard = RUNTIME_REGISTRIES.read();
+    ACTIVE_SESSIONS.fetch_add(1, Ordering::AcqRel);
+    drop(_guard);
+    ActiveSessionGuard
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_SESSIONS.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+#[cfg(test)]
+pub(crate) struct RuntimeRegistriesTestGuard;
+
+#[cfg(test)]
+impl RuntimeRegistriesTestGuard {
+    pub(crate) fn new() -> Self {
+        TEST_RUNTIME_REGISTRIES.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RuntimeRegistriesTestGuard {
+    fn drop(&mut self) {
+        TEST_RUNTIME_REGISTRIES.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestActiveSessionGuard;
+
+#[cfg(test)]
+impl TestActiveSessionGuard {
+    pub(crate) fn new() -> Self {
+        TEST_ACTIVE_SESSIONS.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestActiveSessionGuard {
+    fn drop(&mut self) {
+        TEST_ACTIVE_SESSIONS.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+#[inline]
+fn with_runtime_registries<R>(f: impl FnOnce(&RuntimeRegistries777) -> R) -> Option<R> {
+    #[cfg(test)]
+    {
+        let local = TEST_RUNTIME_REGISTRIES.with(|cell| cell.borrow().clone());
+        if let Some(rt) = local {
+            return Some(f(&rt));
+        }
+    }
+    if !HAS_RUNTIME_REGISTRIES.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = RUNTIME_REGISTRIES.read().ok()?;
+    guard.as_deref().map(f)
 }
 
 #[inline]
 fn runtime_name_to_777(registry: &str, path: &str) -> Option<i32> {
-    if !HAS_RUNTIME_REGISTRIES.load(Ordering::Acquire) {
-        return None;
-    }
-    let guard = RUNTIME_REGISTRIES.read().ok()?;
-    guard.as_ref()?.by_registry.get(registry)?.get(path).copied()
+    with_runtime_registries(|rt| rt.by_registry.get(registry)?.get(path).copied()).flatten()
 }
 
 #[inline]
 pub(crate) fn runtime_remap_static_777(registry: &str, static_777: i32) -> i32 {
-    if !HAS_RUNTIME_REGISTRIES.load(Ordering::Acquire) {
-        return static_777;
-    }
-    let Ok(guard) = RUNTIME_REGISTRIES.read() else {
-        return static_777;
-    };
-    guard
-        .as_ref()
-        .and_then(|rt| rt.static_777_to_runtime.get(registry))
-        .and_then(|m| m.get(&static_777))
-        .copied()
-        .unwrap_or(static_777)
+    with_runtime_registries(|rt| {
+        rt.static_777_to_runtime
+            .get(registry)
+            .and_then(|m| m.get(&static_777))
+            .copied()
+    })
+    .flatten()
+    .unwrap_or(static_777)
 }
 
 #[inline]
-fn runtime_item_777_to_767(item_id_777: i32) -> Option<i32> {
-    if !HAS_RUNTIME_REGISTRIES.load(Ordering::Acquire) {
-        return None;
-    }
-    let guard = RUNTIME_REGISTRIES.read().ok()?;
-    guard.as_ref()?.item_777_to_767.get(&item_id_777).copied()
+fn runtime_item_777_to_767(item_id_777: i32) -> Option<Option<i32>> {
+    with_runtime_registries(|rt| rt.item_777_to_767.get(&item_id_777).copied()).flatten()
 }
 
 #[inline]
-fn runtime_mob_effect_777_to_767(effect_id_777: i32) -> Option<i32> {
-    if !HAS_RUNTIME_REGISTRIES.load(Ordering::Acquire) {
-        return None;
-    }
-    let guard = RUNTIME_REGISTRIES.read().ok()?;
-    guard
-        .as_ref()?
-        .mob_effect_777_to_767
-        .get(&effect_id_777)
-        .copied()
+fn runtime_mob_effect_777_to_767(effect_id_777: i32) -> Option<Option<i32>> {
+    with_runtime_registries(|rt| rt.mob_effect_777_to_767.get(&effect_id_777).copied()).flatten()
 }
 
 fn normalize_runtime_entry_path<'a>(registry: &str, raw_name: &'a str) -> Option<&'a str> {
@@ -6617,8 +6692,10 @@ fn static_id_777_for_drift_check(registry: &str, path: &str) -> Option<i32> {
             let id_767 = VANILLA_COMMAND_ARGS_767
                 .iter()
                 .position(|&entry| {
-                    let entry_path = entry.split_once(':').map_or(entry, |(_, p)| p);
-                    entry_path == path || (path == "team_color" && entry_path == "color")
+                    let Some(entry_key) = normalize_command_arg_key(entry) else {
+                        return false;
+                    };
+                    entry_key == path || (path == "team_color" && entry_key == "color")
                 })
                 .map(|i| i as i32)?;
             if id_767 == 16 {
@@ -6681,9 +6758,16 @@ pub(crate) fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyn
                 if static_id != runtime_id {
                     report.drifted_entries += 1;
                     if report.drift_samples.len() < 32 {
-                        report.drift_samples.push(format!(
-                            "minecraft:{reg_name}/minecraft:{path}: static={static_id} runtime={runtime_id}"
-                        ));
+                        let sample = if path.contains(':') {
+                            format!(
+                                "minecraft:{reg_name}/{path}: static={static_id} runtime={runtime_id}"
+                            )
+                        } else {
+                            format!(
+                                "minecraft:{reg_name}/minecraft:{path}: static={static_id} runtime={runtime_id}"
+                            )
+                        };
+                        report.drift_samples.push(sample);
                     }
                 }
             }
@@ -6699,38 +6783,84 @@ pub(crate) fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyn
         );
     }
 
-    let mut item_777_to_767 = HashMap::new();
+    let mut item_777_to_767: HashMap<i32, Option<i32>> = HashMap::new();
     if let Some(items) = parsed.get("item") {
+        // Every runtime ID present in the snapshot is authoritative and defaults to unmapped
+        // so a 26.3-only item occupying a formerly-vanilla wire ID never falls through to static.
+        for &id_777 in items.values() {
+            item_777_to_767.insert(id_777, None);
+        }
+        // Any static wire ID vacated by a drifted vanilla item must also not fall through.
+        for (path, &runtime_id) in items {
+            if let Some(static_id) = static_id_777_for_drift_check("item", path) {
+                if static_id != runtime_id {
+                    item_777_to_767.entry(static_id).or_insert(None);
+                }
+            }
+        }
         for (id_767, &full_name) in ITEM_NAMES_767.iter().enumerate() {
             if let Some(path) = normalize_runtime_entry_path("item", full_name) {
                 if let Some(&id_777) = items.get(path) {
-                    item_777_to_767.insert(id_777, id_767 as i32);
+                    item_777_to_767.insert(id_777, Some(id_767 as i32));
                 }
             }
         }
     }
 
-    let mut mob_effect_777_to_767 = HashMap::new();
+    let mut mob_effect_777_to_767: HashMap<i32, Option<i32>> = HashMap::new();
     if let Some(effects) = parsed.get("mob_effect") {
+        for &runtime_777 in effects.values() {
+            mob_effect_777_to_767.insert(runtime_777, None);
+        }
+        for (path, &runtime_id) in effects {
+            if let Some(static_id) = static_id_777_for_drift_check("mob_effect", path) {
+                if static_id != runtime_id {
+                    mob_effect_777_to_767.entry(static_id).or_insert(None);
+                }
+            }
+        }
         for &(name, static_777) in MOB_EFFECT_NAME_TO_777 {
             if let Some(static_767) = lookup_run_i32(MOB_EFFECT_RUNS_777_TO_767, static_777) {
                 if let Some(&runtime_777) = effects.get(name) {
-                    mob_effect_777_to_767.insert(runtime_777, static_767);
+                    mob_effect_777_to_767.insert(runtime_777, Some(static_767));
                 }
             }
         }
     }
 
-    let mut guard = RUNTIME_REGISTRIES
-        .write()
-        .map_err(|_| "runtime registries lock poisoned".to_owned())?;
-    *guard = Some(RuntimeRegistries777 {
+    let snapshot = Arc::new(RuntimeRegistries777 {
         by_registry: parsed,
         static_777_to_runtime,
         item_777_to_767,
         mob_effect_777_to_767,
     });
-    HAS_RUNTIME_REGISTRIES.store(true, Ordering::Release);
+
+    #[cfg(test)]
+    {
+        if TEST_ACTIVE_SESSIONS.with(|c| c.get()) > 0 {
+            return Err(
+                "cannot replace Sunrise runtime registries while bridged session(s) are active; load registries before connecting"
+                    .to_owned(),
+            );
+        }
+        TEST_RUNTIME_REGISTRIES.with(|cell| {
+            *cell.borrow_mut() = Some(snapshot);
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let mut guard = RUNTIME_REGISTRIES
+            .write()
+            .map_err(|_| "runtime registries lock poisoned".to_owned())?;
+        if ACTIVE_SESSIONS.load(Ordering::Acquire) > 0 {
+            return Err(
+                "cannot replace Sunrise runtime registries while bridged session(s) are active; load registries before connecting"
+                    .to_owned(),
+            );
+        }
+        *guard = Some(snapshot);
+        HAS_RUNTIME_REGISTRIES.store(true, Ordering::Release);
+    }
     Ok(report)
 }
 
@@ -6750,8 +6880,10 @@ fn parse_registries_json(input: &str) -> Result<HashMap<String, HashMap<String, 
         let reg_key = p.parse_string()?;
         p.skip_ws();
         p.expect_byte(b':')?;
-        let entries = parse_registry_object(&mut p)?;
-        if let Some(norm_reg) = strip_minecraft_prefix(&reg_key) {
+        let norm_reg = strip_minecraft_prefix(&reg_key);
+        let allow_brigadier = norm_reg == Some("command_argument_type");
+        let entries = parse_registry_object(&mut p, allow_brigadier)?;
+        if let Some(norm_reg) = norm_reg {
             if !entries.is_empty() {
                 out.insert(norm_reg.to_owned(), entries);
             }
@@ -6766,7 +6898,10 @@ fn parse_registries_json(input: &str) -> Result<HashMap<String, HashMap<String, 
     Ok(out)
 }
 
-fn parse_registry_object(p: &mut JsonScanner<'_>) -> Result<HashMap<String, i32>, String> {
+fn parse_registry_object(
+    p: &mut JsonScanner<'_>,
+    allow_brigadier: bool,
+) -> Result<HashMap<String, i32>, String> {
     let mut entries = HashMap::new();
     p.skip_ws();
     p.expect_byte(b'{')?;
@@ -6780,7 +6915,7 @@ fn parse_registry_object(p: &mut JsonScanner<'_>) -> Result<HashMap<String, i32>
         p.skip_ws();
         p.expect_byte(b':')?;
         if key == "entries" {
-            entries = parse_entries_object(p)?;
+            entries = parse_entries_object(p, allow_brigadier)?;
         } else {
             p.skip_value()?;
         }
@@ -6794,7 +6929,10 @@ fn parse_registry_object(p: &mut JsonScanner<'_>) -> Result<HashMap<String, i32>
     Ok(entries)
 }
 
-fn parse_entries_object(p: &mut JsonScanner<'_>) -> Result<HashMap<String, i32>, String> {
+fn parse_entries_object(
+    p: &mut JsonScanner<'_>,
+    allow_brigadier: bool,
+) -> Result<HashMap<String, i32>, String> {
     let mut entries = HashMap::new();
     p.skip_ws();
     p.expect_byte(b'{')?;
@@ -6808,7 +6946,12 @@ fn parse_entries_object(p: &mut JsonScanner<'_>) -> Result<HashMap<String, i32>,
         p.skip_ws();
         p.expect_byte(b':')?;
         let protocol_id = parse_entry_protocol_id(p)?;
-        if let (Some(path), Some(id)) = (strip_minecraft_prefix(&entry_key), protocol_id) {
+        let normalized = if allow_brigadier {
+            normalize_command_arg_key(&entry_key)
+        } else {
+            strip_minecraft_prefix(&entry_key)
+        };
+        if let (Some(path), Some(id)) = (normalized, protocol_id) {
             entries.insert(path.to_owned(), id);
         }
         p.skip_ws();
@@ -7273,18 +7416,7 @@ mod tests {
 
     #[test]
     fn runtime_registries_json_detects_drift_and_overrides_lookups() {
-        struct ClearGuard;
-        impl Drop for ClearGuard {
-            fn drop(&mut self) {
-                clear_runtime_registries_for_test();
-            }
-        }
-
-        let _lock = REGISTRY_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        clear_runtime_registries_for_test();
-        let _guard = ClearGuard;
+        let _guard = RuntimeRegistriesTestGuard::new();
 
         // Baseline lookup before override.
         let base_item = vanilla_item_name_to_777("minecraft:diamond").unwrap();
@@ -7334,5 +7466,89 @@ mod tests {
         // Also verify static 767->777 path routes through runtime override table.
         assert_eq!(map_vanilla_menu_767_to_777(14), Some(9104));
         assert_eq!(map_vanilla_command_arg_767_to_777(53), Some(9114));
+        assert_eq!(crate::remap::RemapTable::new().remap_command_arg(16), Some(9111));
+    }
+
+    #[test]
+    fn runtime_registries_preserve_brigadier_command_arguments() {
+        let _guard = RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:command_argument_type": {
+                "entries": {
+                    "brigadier:integer": { "protocol_id": 70 },
+                    "brigadier:string": { "protocol_id": 71 },
+                    "minecraft:team_color": { "protocol_id": 72 }
+                }
+            }
+        }"#;
+        let report = crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+        assert_eq!(report.drifted_entries, 3);
+        assert!(
+            report
+                .drift_samples
+                .iter()
+                .any(|s| s.contains("command_argument_type/brigadier:integer: static=3 runtime=70")),
+            "unexpected drift samples: {:?}",
+            report.drift_samples
+        );
+        assert_eq!(vanilla_command_arg_name_to_777("brigadier:integer"), Some(70));
+        assert_eq!(map_vanilla_command_arg_767_to_777(3), Some(70));
+        assert_eq!(vanilla_command_arg_name_to_777("brigadier:string"), Some(71));
+        assert_eq!(map_vanilla_command_arg_767_to_777(5), Some(71));
+        assert_eq!(vanilla_command_arg_name_to_777("minecraft:team_color"), Some(72));
+        assert_eq!(vanilla_command_arg_name_to_777("minecraft:color"), Some(72));
+    }
+
+    #[test]
+    fn runtime_reverse_lookups_distinguish_unsupported_and_vacated_ids() {
+        let _guard = RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:item": {
+                "entries": {
+                    "minecraft:diamond": { "protocol_id": 2000 },
+                    "minecraft:copper_sword": { "protocol_id": 1012 }
+                }
+            },
+            "minecraft:mob_effect": {
+                "entries": {
+                    "minecraft:poison": { "protocol_id": 50 },
+                    "minecraft:breath_of_the_nautilus": { "protocol_id": 18 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+        assert_eq!(map_vanilla_item_777_to_767(1012), None); // copper_sword has no 767 counterpart
+        assert_eq!(map_vanilla_item_777_to_767(2000), Some(805)); // diamond moved to 2000
+        assert_eq!(map_vanilla_item_777_to_767(1), Some(1)); // unmentioned stone falls back statically
+
+        assert_eq!(map_vanilla_mob_effect_777_to_767(18), None); // breath_of_the_nautilus has no 767 counterpart
+        assert_eq!(map_vanilla_mob_effect_777_to_767(50), Some(18)); // poison moved to 50
+
+        // Vacated static ID (even without a new item occupying it) must also return None.
+        let vacated_json = r#"{
+            "minecraft:item": {
+                "entries": {
+                    "minecraft:diamond": { "protocol_id": 2001 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(vacated_json).expect("valid registries json");
+        assert_eq!(map_vanilla_item_777_to_767(1012), None);
+        assert_eq!(map_vanilla_item_777_to_767(2001), Some(805));
+    }
+
+    #[test]
+    fn runtime_registries_reject_replacement_while_session_active() {
+        let _guard = RuntimeRegistriesTestGuard::new();
+        let json = r#"{ "minecraft:item": { "entries": { "minecraft:diamond": { "protocol_id": 2222 } } } }"#;
+        {
+            let _session = TestActiveSessionGuard::new();
+            let err = crate::api::load_sunrise_registries_json_str(json)
+                .expect_err("must reject runtime registry replacement during active session");
+            assert!(err.contains("active"), "unexpected error: {err}");
+        }
+        crate::api::load_sunrise_registries_json_str(json)
+            .expect("replacement succeeds once no sessions are active");
+        assert_eq!(vanilla_item_name_to_777("minecraft:diamond"), Some(2222));
     }
 }

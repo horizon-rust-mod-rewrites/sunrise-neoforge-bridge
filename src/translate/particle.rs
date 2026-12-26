@@ -59,8 +59,23 @@ mod id_777 {
     pub const ITEM: i32 = 57;
     pub const VIBRATION: i32 = 58;
     pub const POOF: i32 = 69;
+    pub const SMOKE: i32 = 72;
     pub const SHRIEK: i32 = 115;
     pub const DUST_PILLAR: i32 = 121;
+}
+
+/// Resolve `minecraft:poof` through the runtime registry, falling back to static `69`.
+#[inline]
+pub(crate) fn poof_particle_id_777() -> i32 {
+    crate::vanilla_registries::vanilla_particle_name_to_777("minecraft:poof")
+        .unwrap_or(id_777::POOF)
+}
+
+/// Resolve `minecraft:smoke` through the runtime registry, falling back to static `72`.
+#[inline]
+pub(crate) fn smoke_particle_id_777() -> i32 {
+    crate::vanilla_registries::vanilla_particle_name_to_777("minecraft:smoke")
+        .unwrap_or(id_777::SMOKE)
 }
 
 /// Convert a normalized float channel (`0.0..=1.0`) to `0..=255` via
@@ -94,7 +109,10 @@ pub fn translate_particle_options_767_to_777(
     registry: &BridgeRegistry,
 ) -> WireResult<bool> {
     let id_767 = r.varint()?;
-    let Some(id_777) = remap.remap_particle(id_767) else {
+    let (Some(schema_id), Some(id_777)) = (
+        remap.canonical_particle_777(id_767),
+        remap.remap_particle(id_767),
+    ) else {
         let name = remap
             .particle_resource_name(id_767)
             .unwrap_or_else(|| format!("unknown:particle_{id_767}"));
@@ -104,7 +122,7 @@ pub fn translate_particle_options_767_to_777(
                 if let Some(bytes) = decoded.replacement_777 {
                     w.bytes(&bytes);
                 } else {
-                    w.varint(id_777::POOF);
+                    w.varint(poof_particle_id_777());
                 }
                 return Ok(true);
             }
@@ -118,7 +136,7 @@ pub fn translate_particle_options_767_to_777(
     };
 
     let mut synced = true;
-    match id_777 {
+    match schema_id {
         id_777::BLOCK | id_777::BLOCK_MARKER | id_777::FALLING_DUST | id_777::DUST_PILLAR => {
             let state_767 = r.varint()?;
             let mapped = if state_767 >= 0 {
@@ -168,13 +186,13 @@ pub fn translate_particle_options_767_to_777(
                 // Consume empty slot count and emit a valid parameterless particle
                 // because 777's `ItemStackTemplate` forbids count == 0 / air.
                 let _ = r.varint()?;
-                w.varint(id_777::POOF);
+                w.varint(poof_particle_id_777());
             } else {
                 let mut tmp = Writer::new();
                 synced = item::translate_slot_to_template_767_to_777(r, &mut tmp, remap, registry)?;
                 let mapped_item = Reader::new(&tmp.data).varint()?;
                 if mapped_item <= 0 {
-                    w.varint(id_777::POOF);
+                    w.varint(poof_particle_id_777());
                 } else {
                     w.varint(id_777);
                     w.bytes(&tmp.data);
@@ -659,5 +677,88 @@ mod tests {
         let is_synced =
             translate_particle_options_767_to_777(&mut ir, &mut iout, &remap, &reg).unwrap();
         assert!(!is_synced);
+    }
+
+    #[test]
+    fn particle_schema_dispatch_uses_canonical_id_under_runtime_overrides() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:particle_type": {
+                "entries": {
+                    "minecraft:dust": { "protocol_id": 69 },
+                    "minecraft:poof": { "protocol_id": 21 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut remap = RemapTable::new();
+        remap.record_particle(120, "modx:skipme".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_particle_option_decoder(
+            "modx".to_owned(),
+            std::sync::Arc::new(|name, rest| {
+                if name == "modx:skipme" && !rest.is_empty() {
+                    Some(crate::api::DecodedParticle::skip(1))
+                } else {
+                    None
+                }
+            }),
+        );
+
+        // 1. Dust (767 id 13) remapped to runtime 69 (static POOF) still parses 4 floats and emits 69.
+        let mut dust = Writer::new();
+        dust.varint(13);
+        dust.f32(1.0);
+        dust.f32(0.0);
+        dust.f32(0.0);
+        dust.f32(2.0);
+        dust.u8(0x5A); // trailing sentinel must remain unread
+        let mut dr = Reader::new(&dust.data);
+        let mut dout = Writer::new();
+        assert!(translate_particle_options_767_to_777(&mut dr, &mut dout, &remap, &reg).unwrap());
+        assert_eq!(dr.rest(), &[0x5A]);
+        let mut out_r = Reader::new(&dout.data);
+        assert_eq!(out_r.varint().unwrap(), 69);
+        assert_eq!(out_r.i32().unwrap(), 0xFF_FF_00_00u32 as i32);
+        assert_eq!(out_r.f32().unwrap(), 2.0);
+        assert_eq!(out_r.remaining(), 0);
+
+        // 2. DecodedParticle::skip emits runtime poof ID (21), not static 69.
+        let mut skip_src = Writer::new();
+        skip_src.varint(120);
+        skip_src.u8(0xAA);
+        let mut sr = Reader::new(&skip_src.data);
+        let mut sout = Writer::new();
+        assert!(translate_particle_options_767_to_777(&mut sr, &mut sout, &remap, &reg).unwrap());
+        assert_eq!(Reader::new(&sout.data).varint().unwrap(), 21);
+
+        // 3. Empty ITEM particle (767 id 44, count = 0) emits runtime poof ID (21).
+        let mut empty_item = Writer::new();
+        empty_item.varint(44);
+        empty_item.varint(0);
+        let mut er = Reader::new(&empty_item.data);
+        let mut eout = Writer::new();
+        assert!(translate_particle_options_767_to_777(&mut er, &mut eout, &remap, &reg).unwrap());
+        assert_eq!(Reader::new(&eout.data).varint().unwrap(), 21);
+
+        // 4. Dust remapped to runtime 22 (static DUST_COLOR_TRANSITION) still uses 4-float dust schema.
+        let json2 = r#"{
+            "minecraft:particle_type": {
+                "entries": {
+                    "minecraft:dust": { "protocol_id": 22 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json2).expect("valid registries json");
+        let mut dr2 = Reader::new(&dust.data);
+        let mut dout2 = Writer::new();
+        assert!(translate_particle_options_767_to_777(&mut dr2, &mut dout2, &remap, &reg).unwrap());
+        assert_eq!(dr2.rest(), &[0x5A]);
+        let mut out_r2 = Reader::new(&dout2.data);
+        assert_eq!(out_r2.varint().unwrap(), 22);
+        assert_eq!(out_r2.i32().unwrap(), 0xFF_FF_00_00u32 as i32);
+        assert_eq!(out_r2.f32().unwrap(), 2.0);
+        assert_eq!(out_r2.remaining(), 0);
     }
 }

@@ -311,7 +311,7 @@ pub fn translate_c2s(
             let out = containers::translate_container_click_777_to_767(
                 payload,
                 &ctx.containers,
-                &ctx.remap,
+                ctx.c2s_remap(),
             )?;
             Ok(TranslationActions::forward_one(
                 c2s_767::CONTAINER_CLICK,
@@ -343,17 +343,19 @@ pub fn translate_c2s(
             let sneaking = r.bool()?;
 
             let entity_type_767 = ctx.entities.get(&entity_id).copied();
-            let resource_id = entity_type_767.and_then(|t| ctx.remap.entity_resource_name(t));
+            let resource_id = entity_type_767.and_then(|t| ctx.c2s_remap().entity_resource_name(t));
+            let is_armor_stand = match resource_id.as_deref() {
+                Some(name) => name == "minecraft:armor_stand" || name == "armor_stand",
+                None => entity_type_767 == Some(crate::vanilla_registries::ENTITY_767_ARMOR_STAND),
+            };
             let mode = resource_id
                 .as_deref()
                 .and_then(|name| registry.resolve_entity_interact_mode(name))
-                .unwrap_or(
-                    if entity_type_767 == Some(crate::vanilla_registries::ENTITY_767_ARMOR_STAND) {
-                        EntityInteractMode::InteractAt
-                    } else {
-                        EntityInteractMode::Interact
-                    },
-                );
+                .unwrap_or(if is_armor_stand {
+                    EntityInteractMode::InteractAt
+                } else {
+                    EntityInteractMode::Interact
+                });
 
             let mut forward = Vec::with_capacity(2);
             if matches!(mode, EntityInteractMode::InteractAt | EntityInteractMode::Both) {
@@ -522,7 +524,7 @@ pub fn translate_c2s(
             ))
         }
         gameplay::ids_777::serverbound::SET_BEACON => {
-            let out = gameplay::translate_set_beacon_777_to_767(payload, &ctx.remap)?;
+            let out = gameplay::translate_set_beacon_777_to_767(payload, ctx.c2s_remap())?;
             Ok(TranslationActions::forward_one(
                 gameplay::ids_767::serverbound::SET_BEACON,
                 out,
@@ -540,7 +542,7 @@ pub fn translate_c2s(
         gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT => {
             let out = gameplay::translate_set_creative_mode_slot_777_to_767(
                 payload,
-                &ctx.remap,
+                ctx.c2s_remap(),
                 registry,
             )?;
             Ok(TranslationActions::forward_one(
@@ -553,7 +555,7 @@ pub fn translate_c2s(
                 payload,
                 &ctx.recent_blocks,
                 &ctx.containers,
-                &ctx.remap,
+                ctx.c2s_remap(),
             )? {
                 Some(out) => Ok(TranslationActions::forward_one(
                     gameplay::ids_767::serverbound::PICK_ITEM,
@@ -567,7 +569,7 @@ pub fn translate_c2s(
                 payload,
                 &ctx.entities,
                 &ctx.containers,
-                &ctx.remap,
+                ctx.c2s_remap(),
             )? {
                 Some(out) => Ok(TranslationActions::forward_one(
                     gameplay::ids_767::serverbound::PICK_ITEM,
@@ -702,34 +704,78 @@ pub fn translate_s2c(
     payload: &[u8],
     registry: &BridgeRegistry,
 ) -> WireResult<TranslationActions> {
+    // Phase-control packets bypass clientbound Play filters so extensions cannot drop or alter them.
+    if packet_id == s2c_767::START_CONFIGURATION {
+        return translate_s2c_unfiltered(ctx, packet_id, payload, registry);
+    }
     let Some(filtered) = registry.filter_clientbound_play_packets(packet_id, &ctx.session, payload)
     else {
-        return translate_s2c_unfiltered(ctx, packet_id, payload, registry);
+        let mut actions = translate_s2c_unfiltered(ctx, packet_id, payload, registry)?;
+        if packet_id == s2c_767::RESPAWN {
+            actions
+                .lifecycle_events
+                .push(crate::translate::LifecycleEvent::Respawn);
+        }
+        return Ok(actions);
     };
     let mut merged = TranslationActions {
         reply_to_sender: filtered.replies,
         ..TranslationActions::default()
     };
+    let mut emitted_or_replied = !merged.reply_to_sender.is_empty();
+    let mut last_err: Option<WireError> = None;
     for (pkt_id, pkt_payload) in filtered.packets {
-        let step = translate_s2c_unfiltered(ctx, pkt_id, &pkt_payload, registry)?;
-        merged.forward.extend(step.forward);
-        merged.reply_to_sender.extend(step.reply_to_sender);
-        if step.set_compression.is_some() {
-            merged.set_compression = step.set_compression;
+        if pkt_id == s2c_767::START_CONFIGURATION {
+            diag::warn_once(
+                "filter_phase_control",
+                "synthetic_start_configuration",
+                "ignoring synthetic START_CONFIGURATION emitted by a clientbound Play filter",
+            );
+            continue;
         }
-        if step.next_state.is_some() {
-            merged.next_state = step.next_state;
+        match translate_s2c_unfiltered(ctx, pkt_id, &pkt_payload, registry) {
+            Ok(step) => {
+                emitted_or_replied = true;
+                merged.forward.extend(step.forward);
+                merged.reply_to_sender.extend(step.reply_to_sender);
+                if step.set_compression.is_some() {
+                    merged.set_compression = step.set_compression;
+                }
+                if step.next_state.is_some() {
+                    merged.next_state = step.next_state;
+                }
+                if step.disconnect_reason.is_some() {
+                    merged.disconnect_reason = step.disconnect_reason;
+                }
+                merged.probed_channels.extend(step.probed_channels);
+                if step.biome_global_bits.is_some() {
+                    merged.biome_global_bits = step.biome_global_bits;
+                }
+                if step.dimension_types.is_some() {
+                    merged.dimension_types = step.dimension_types;
+                }
+                merged.lifecycle_events.extend(step.lifecycle_events);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[nf-bridge] s2c filtered packet translation failed (source=0x{packet_id:02x}, emitted=0x{pkt_id:02x}, len={}): {err}",
+                    pkt_payload.len()
+                );
+                last_err = Some(err);
+            }
         }
-        if step.disconnect_reason.is_some() {
-            merged.disconnect_reason = step.disconnect_reason;
+    }
+    if !emitted_or_replied {
+        if let Some(err) = last_err {
+            return Err(err);
         }
-        merged.probed_channels.extend(step.probed_channels);
-        if step.biome_global_bits.is_some() {
-            merged.biome_global_bits = step.biome_global_bits;
-        }
-        if step.dimension_types.is_some() {
-            merged.dimension_types = step.dimension_types;
-        }
+    }
+    // Deliver respawn callback at the server-received RESPAWN boundary even if dropped by a filter,
+    // and never for synthetic RESPAWN packets emitted from a filter on another packet ID.
+    if packet_id == s2c_767::RESPAWN {
+        merged
+            .lifecycle_events
+            .push(crate::translate::LifecycleEvent::Respawn);
     }
     Ok(merged)
 }
@@ -749,6 +795,7 @@ fn translate_s2c_unfiltered(
             let (out, dim, entity_id, info) =
                 translate_login_767_to_777(payload, &ctx.dimension_types)?;
             ctx.reset_dimension_state();
+            ctx.c2s_play_remap = None;
             ctx.player_entity_id = entity_id;
             ctx.entities
                 .insert(entity_id, crate::vanilla_registries::ENTITY_767_PLAYER);
@@ -765,7 +812,6 @@ fn translate_s2c_unfiltered(
                 ctx.player_entity_id,
                 crate::vanilla_registries::ENTITY_767_PLAYER,
             );
-            registry.fire_on_respawn(&ctx.session);
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -777,12 +823,17 @@ fn translate_s2c_unfiltered(
                 &ctx.remap,
                 registry,
             )?;
+            let mut r = Reader::new(payload);
+            if let (Ok(chunk_x), Ok(chunk_z)) = (r.i32(), r.i32()) {
+                invalidate_recent_blocks_in_chunk(&mut ctx.recent_blocks, chunk_x, chunk_z);
+            }
             Ok(TranslationActions::forward_one(
                 s2c_777::LEVEL_CHUNK_WITH_LIGHT,
                 out,
             ))
         }
         s2c_767::BLOCK_UPDATE => {
+            let out = translate_block_update_767_to_777(payload, &ctx.remap, registry)?;
             if let Ok((pos, state_767)) = (|| -> WireResult<(i64, u32)> {
                 let mut r = Reader::new(payload);
                 let pos = r.i64()?;
@@ -791,12 +842,11 @@ fn translate_s2c_unfiltered(
             })() {
                 record_recent_block(&mut ctx.recent_blocks, pos, state_767);
             }
-            let out = translate_block_update_767_to_777(payload, &ctx.remap, registry)?;
             Ok(TranslationActions::forward_one(s2c_777::BLOCK_UPDATE, out))
         }
         s2c_767::SECTION_BLOCKS_UPDATE => {
-            record_section_blocks(&mut ctx.recent_blocks, payload);
             let out = translate_section_blocks_update_767_to_777(payload, &ctx.remap, registry)?;
+            record_section_blocks(&mut ctx.recent_blocks, payload);
             Ok(TranslationActions::forward_one(
                 s2c_777::SECTION_BLOCKS_UPDATE,
                 out,
@@ -996,10 +1046,19 @@ fn translate_s2c_unfiltered(
             s2c_777::CHUNK_BATCH_FINISHED,
             payload.to_vec(),
         )),
-        s2c_767::FORGET_LEVEL_CHUNK => Ok(TranslationActions::forward_one(
-            s2c_777::FORGET_LEVEL_CHUNK,
-            payload.to_vec(),
-        )),
+        s2c_767::FORGET_LEVEL_CHUNK => {
+            if let Ok(packed) = Reader::new(payload).i64() {
+                invalidate_recent_blocks_in_chunk(
+                    &mut ctx.recent_blocks,
+                    packed as i32,
+                    (packed >> 32) as i32,
+                );
+            }
+            Ok(TranslationActions::forward_one(
+                s2c_777::FORGET_LEVEL_CHUNK,
+                payload.to_vec(),
+            ))
+        }
         s2c_767::LIGHT_UPDATE => {
             let out = translate_light_update_767_to_777(payload)?;
             Ok(TranslationActions::forward_one(s2c_777::LIGHT_UPDATE, out))
@@ -1538,8 +1597,8 @@ fn encode_c2s_play_replies(replies: Vec<(String, Vec<u8>)>) -> Vec<(i32, Vec<u8>
 }
 
 /// Bridge `neoforge:advanced_open_screen` (`window_id: VarInt, menu: VarInt, title: Component,
-/// extra: ByteArray`) to Sunrise `OPEN_SCREEN` when `menu` resolves to a vanilla menu (`0..=24`);
-/// log and drop non-vanilla or malformed payloads safely.
+/// extra: ByteArray`) to Sunrise `OPEN_SCREEN` when `menu` resolves to a supported vanilla menu
+/// (including runtime-overridden IDs); log and drop non-vanilla or malformed payloads safely.
 fn handle_neoforge_advanced_open_screen(
     data: &[u8],
     remap: &RemapTable,
@@ -1560,7 +1619,7 @@ fn handle_neoforge_advanced_open_screen(
             return Ok(TranslationActions::drop_packet());
         }
     };
-    if let Some(mapped_menu) = remap.remap_menu(menu_767).filter(|m| (0..=24).contains(m)) {
+    if let Some(mapped_menu) = remap.remap_menu(menu_767).filter(|&m| m >= 0) {
         let mut w = Writer::with_capacity(title_bytes.len() + 10);
         w.varint(window_id);
         w.varint(mapped_menu);
@@ -1635,6 +1694,21 @@ fn record_recent_block(recent_blocks: &mut std::collections::HashMap<i64, u32>, 
         }
     }
     recent_blocks.insert(pos, state_767);
+}
+
+fn invalidate_recent_blocks_in_chunk(
+    recent_blocks: &mut std::collections::HashMap<i64, u32>,
+    chunk_x: i32,
+    chunk_z: i32,
+) {
+    if recent_blocks.is_empty() {
+        return;
+    }
+    recent_blocks.retain(|&pos, _| {
+        let bx = (pos >> 38) as i32;
+        let bz = ((pos << 26) >> 38) as i32;
+        (bx >> 4) != chunk_x || (bz >> 4) != chunk_z
+    });
 }
 
 fn record_section_blocks(recent_blocks: &mut std::collections::HashMap<i64, u32>, payload: &[u8]) {
@@ -5378,16 +5452,7 @@ mod tests {
     }
 
     #[test]
-    fn start_configuration_clears_all_session_state_and_fires_hook() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let fired = Arc::new(AtomicUsize::new(0));
-        let f_clone = Arc::clone(&fired);
-        let mut reg = BridgeRegistry::new();
-        reg.register_session_reconfigure_hook(Arc::new(move |_| {
-            f_clone.fetch_add(1, Ordering::SeqCst);
-        }));
-
+    fn start_configuration_retains_play_state_until_ack_and_queues_lifecycle_event() {
         let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
         ctx.set_state(ProtocolState::Play);
         ctx.entities.insert(5, 10);
@@ -5406,19 +5471,43 @@ mod tests {
         ctx.containers
             .set_slot(0, 5, containers::CachedSlot::empty());
 
+        let reg = BridgeRegistry::new();
         let act = ctx
             .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg)
             .unwrap();
-        assert!(ctx.entities.is_empty());
+        // S2C-only/Configuration state clears immediately; callback is queued for post-lock dispatch.
         assert!(ctx.placeholder_entities.is_empty());
-        assert!(ctx.recent_blocks.is_empty());
         assert!(ctx.dimension_types.is_empty());
         assert_eq!(ctx.menu_extra_revision, 0);
         assert_eq!(ctx.remap.item_resource_name(2_500), None);
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            act.lifecycle_events,
+            vec![crate::translate::LifecycleEvent::StartConfiguration]
+        );
+        // Play caches and c2s_play_remap stay intact until C2S acknowledges Configuration.
+        assert_eq!(ctx.entities.get(&5), Some(&10));
+        assert_eq!(ctx.recent_blocks.get(&123), Some(&1));
+        assert_eq!(
+            ctx.c2s_remap().item_resource_name(2_500).as_deref(),
+            Some("mymod:x")
+        );
         // Emits START_CONFIGURATION + both proactive queries (sunrise:payloads + sunrise:menu_extra).
         assert_eq!(act.forward.len(), 3);
         assert_eq!(act.forward[0].0, s2c_777::START_CONFIGURATION);
+
+        // Once the client sends CONFIGURATION_ACKNOWLEDGED, Play caches and snapshot clear.
+        let ack = ctx
+            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[], &reg)
+            .unwrap();
+        assert_eq!(
+            ack.forward,
+            vec![(c2s_767::CONFIGURATION_ACKNOWLEDGED, Vec::new())]
+        );
+        assert_eq!(ctx.c2s_state, ProtocolState::Configuration);
+        assert!(ctx.entities.is_empty());
+        assert!(ctx.recent_blocks.is_empty());
+        assert!(ctx.c2s_play_remap.is_none());
+        assert_eq!(ctx.c2s_remap().item_resource_name(2_500), None);
     }
 
     #[test]
@@ -5756,6 +5845,382 @@ mod tests {
             .unwrap()
             .forward
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn advanced_open_screen_accepts_runtime_overridden_menu_id_above_24() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:menu": {
+                "entries": {
+                    "minecraft:furnace": { "protocol_id": 9104 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_menu(30, "minecraft:furnace".into());
+        let reg = BridgeRegistry::new();
+
+        let mut inner = Writer::new();
+        inner.varint(5); // window_id
+        inner.varint(30); // shifted furnace
+        inner.u8(8); // TAG_String ""
+        inner.u16(0);
+        inner.byte_array(&[]);
+        let mut payload = Writer::new();
+        payload.string("neoforge:advanced_open_screen");
+        payload.bytes(&inner.data);
+
+        let act = ctx
+            .translate_s2c(s2c_767::CUSTOM_PAYLOAD, &payload.data, &reg)
+            .unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, s2c_777::OPEN_SCREEN);
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 9104);
+    }
+
+    #[test]
+    fn armor_stand_interact_default_uses_resolved_resource_name() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_entity(250, "minecraft:armor_stand".into());
+        ctx.remap.record_entity(3, "mymod:npc".into());
+        ctx.entities.insert(10, 250);
+        ctx.entities.insert(11, 3);
+        let reg = BridgeRegistry::new();
+
+        let send_interact = |ctx: &mut ConnectionTranslator, eid: i32| {
+            let mut w = Writer::new();
+            w.varint(eid);
+            w.varint(0); // main hand
+            w.u8(0); // LpVec3 zero
+            w.bool(false); // sneaking
+            ctx.translate_c2s(c2s_777::INTERACT, &w.data, &reg).unwrap()
+        };
+
+        // Shifted armor stand (250 -> minecraft:armor_stand) must default to INTERACT_AT (2).
+        let a1 = send_interact(&mut ctx, 10);
+        assert_eq!(a1.forward.len(), 1);
+        let mut r1 = Reader::new(&a1.forward[0].1);
+        assert_eq!(r1.varint().unwrap(), 10);
+        assert_eq!(r1.varint().unwrap(), 2);
+
+        // Non-armor-stand occupying canonical armor-stand ID 3 must default to INTERACT (0).
+        let a2 = send_interact(&mut ctx, 11);
+        assert_eq!(a2.forward.len(), 1);
+        let mut r2 = Reader::new(&a2.forward[0].1);
+        assert_eq!(r2.varint().unwrap(), 11);
+        assert_eq!(r2.varint().unwrap(), 0);
+    }
+
+    #[test]
+    fn forget_and_replace_chunk_invalidate_recent_blocks_for_pick_item() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        let reg = BridgeRegistry::new();
+        let pack_pos = |x: i32, y: i32, z: i32| -> i64 {
+            (((x as i64) & 0x3FF_FFFF) << 38)
+                | (((z as i64) & 0x3FF_FFFF) << 12)
+                | ((y as i64) & 0xFFF)
+        };
+        let stone_767 = ctx.remap.item_id_767_by_name("minecraft:stone").unwrap();
+        let mut stone_set = Writer::new();
+        stone_set.i8(0);
+        stone_set.varint(1);
+        stone_set.i16(38);
+        stone_set.varint(1);
+        stone_set.varint(stone_767);
+        stone_set.varint(0);
+        stone_set.varint(0);
+        let _ = ctx
+            .translate_s2c(s2c_767::CONTAINER_SET_SLOT, &stone_set.data, &reg)
+            .unwrap();
+
+        let pos_c00 = pack_pos(2, 64, 3); // chunk (0, 0)
+        let pos_neg = pack_pos(-1, 64, -17); // chunk (-1, -2)
+        let pos_c10 = pack_pos(18, 64, 3); // chunk (1, 0)
+        for pos in [pos_c00, pos_neg, pos_c10] {
+            let mut bu = Writer::new();
+            bu.i64(pos);
+            bu.varint(1); // stone
+            let _ = ctx.translate_s2c(s2c_767::BLOCK_UPDATE, &bu.data, &reg).unwrap();
+        }
+
+        // FORGET_LEVEL_CHUNK for (-1, -2) invalidates only pos_neg.
+        let packed_neg = (i64::from(-1i32) & 0xFFFF_FFFF) | (i64::from(-2i32) << 32);
+        let mut forget = Writer::new();
+        forget.i64(packed_neg);
+        let _ = ctx
+            .translate_s2c(s2c_767::FORGET_LEVEL_CHUNK, &forget.data, &reg)
+            .unwrap();
+        assert!(!ctx.recent_blocks.contains_key(&pos_neg));
+        assert!(ctx.recent_blocks.contains_key(&pos_c00));
+        assert!(ctx.recent_blocks.contains_key(&pos_c10));
+
+        // LEVEL_CHUNK_WITH_LIGHT replacing chunk (0, 0) invalidates pos_c00 while preserving pos_c10.
+        let mut chunk = Writer::new();
+        chunk.i32(0);
+        chunk.i32(0);
+        chunk.u8(0); // empty heightmaps NBT
+        chunk.byte_array(&[]);
+        chunk.varint(0); // 0 block entities
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.long_array(&[]);
+        chunk.varint(0);
+        chunk.varint(0);
+        let _ = ctx
+            .translate_s2c(s2c_767::LEVEL_CHUNK_WITH_LIGHT, &chunk.data, &reg)
+            .unwrap();
+        assert!(!ctx.recent_blocks.contains_key(&pos_c00));
+        assert!(ctx.recent_blocks.contains_key(&pos_c10));
+
+        // PICK_ITEM_FROM_BLOCK for invalidated chunk (0, 0) drops cleanly.
+        let mut pick_old = Writer::new();
+        pick_old.i64(pos_c00);
+        pick_old.bool(false);
+        assert!(ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
+                &pick_old.data,
+                &reg,
+            )
+            .unwrap()
+            .forward
+            .is_empty());
+    }
+
+    #[test]
+    fn in_flight_container_click_and_creative_slot_survive_start_configuration_until_ack() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        let reg = BridgeRegistry::new();
+
+        let diamond_767 = 805;
+        let diamond_777 = crate::vanilla_registries::vanilla_item_name_to_777("minecraft:diamond")
+            .unwrap();
+        // Record shifted Play-era item mapping: 767 id 900 -> minecraft:diamond.
+        ctx.remap.record_item(900, "minecraft:diamond".into());
+
+        // Populate cached slot 5 in container 0 with raw 767 diamond (count=3, item=900, 0 added, 0 removed).
+        let mut cached_set = Writer::new();
+        cached_set.i8(0);
+        cached_set.varint(1);
+        cached_set.i16(5);
+        cached_set.varint(3);
+        cached_set.varint(900);
+        cached_set.varint(0);
+        cached_set.varint(0);
+        let _ = ctx
+            .translate_s2c(s2c_767::CONTAINER_SET_SLOT, &cached_set.data, &reg)
+            .unwrap();
+
+        // Server sends START_CONFIGURATION and then immediately mutates ctx.remap with new Config data.
+        let _ = ctx
+            .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg)
+            .unwrap();
+        assert_eq!(ctx.s2c_state, ProtocolState::Configuration);
+        assert_eq!(ctx.c2s_state, ProtocolState::Play);
+        ctx.remap.record_item(950, "minecraft:diamond".into());
+
+        // In-flight C2S CONTAINER_CLICK must still resolve cached 767 bytes (item 900), NOT [0] air.
+        let mut click = Writer::new();
+        click.varint(0); // container_id
+        click.varint(1); // state_id
+        click.i16(5); // slot
+        click.i8(0); // button
+        click.varint(0); // PICKUP
+        click.varint(1); // changed_len
+        click.i16(5); // changed_slot
+        click.bool(true); // present
+        click.varint(diamond_777);
+        click.varint(3);
+        click.varint(0);
+        click.varint(0);
+        click.bool(false); // empty carried slot
+        let click_act = ctx
+            .translate_c2s(c2s_777::CONTAINER_CLICK, &click.data, &reg)
+            .unwrap();
+        assert_eq!(click_act.forward.len(), 1);
+        let mut cr = Reader::new(&click_act.forward[0].1);
+        let _ = (
+            cr.u8().unwrap(),
+            cr.varint().unwrap(),
+            cr.i16().unwrap(),
+            cr.i8().unwrap(),
+            cr.varint().unwrap(),
+        );
+        assert_eq!(cr.varint().unwrap(), 1); // changed_len
+        assert_eq!(cr.i16().unwrap(), 5);
+        assert_eq!(cr.varint().unwrap(), 3); // count (NOT 0 air!)
+        assert_eq!(cr.varint().unwrap(), 900); // Play-era shifted ID
+
+        // In-flight C2S SET_CREATIVE_MODE_SLOT must also use Play-era remap (900, not Config 950).
+        let mut creative = Writer::new();
+        creative.i16(36);
+        creative.varint(1); // count
+        creative.varint(diamond_777);
+        creative.varint(0); // positive components
+        creative.varint(0); // negative components
+        let creative_act = ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT,
+                &creative.data,
+                &reg,
+            )
+            .unwrap();
+        let mut crr = Reader::new(&creative_act.forward[0].1);
+        assert_eq!(crr.i16().unwrap(), 36);
+        assert_eq!(crr.varint().unwrap(), 1);
+        assert_eq!(crr.varint().unwrap(), 900);
+        assert_ne!(900, diamond_767);
+
+        // CONFIGURATION_ACKNOWLEDGED transitions C2S and clears Play caches & snapshot.
+        let _ = ctx
+            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[], &reg)
+            .unwrap();
+        assert_eq!(ctx.c2s_state, ProtocolState::Configuration);
+        assert!(ctx.c2s_play_remap.is_none());
+        assert_eq!(
+            ctx.c2s_remap().item_resource_name(950).as_deref(),
+            Some("minecraft:diamond")
+        );
+    }
+
+    #[test]
+    fn configuration_acknowledged_bypasses_c2s_play_filters() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_serverbound_play_packet_filter(
+            c2s_767::CONFIGURATION_ACKNOWLEDGED,
+            Arc::new(|_, _| crate::api::FilterAction::Drop),
+        );
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+
+        let act = ctx
+            .translate_c2s(c2s_777::CONFIGURATION_ACKNOWLEDGED, &[], &reg)
+            .unwrap();
+        assert_eq!(
+            act.forward,
+            vec![(c2s_767::CONFIGURATION_ACKNOWLEDGED, Vec::new())]
+        );
+        assert_eq!(ctx.c2s_state, ProtocolState::Configuration);
+    }
+
+    fn make_respawn_payload() -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(0);
+        w.string("minecraft:the_nether");
+        w.i64(0);
+        w.u8(0);
+        w.i8(-1);
+        w.bool(false);
+        w.bool(false);
+        w.bool(false);
+        w.varint(0);
+        w.u8(0);
+        w.data
+    }
+
+    #[test]
+    fn clientbound_filter_batch_keeps_respawn_and_reply_when_later_packet_fails() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_clientbound_play_packet_filter(
+            s2c_767::RESPAWN,
+            Arc::new(|_, payload| {
+                crate::api::FilterAction::Replace {
+                    packets: vec![
+                        (s2c_767::RESPAWN, payload.to_vec()),
+                        (s2c_767::BLOCK_UPDATE, vec![0xFF]), // malformed -> Err
+                    ],
+                    replies: vec![(c2s_767::KEEP_ALIVE, vec![1, 2, 3, 4, 5, 6, 7, 8])],
+                }
+            }),
+        );
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+
+        let act = ctx
+            .translate_s2c(s2c_767::RESPAWN, &make_respawn_payload(), &reg)
+            .unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(act.forward[0].0, s2c_777::RESPAWN);
+        assert_eq!(
+            act.reply_to_sender,
+            vec![(c2s_767::KEEP_ALIVE, vec![1, 2, 3, 4, 5, 6, 7, 8])]
+        );
+        assert_eq!(
+            act.lifecycle_events,
+            vec![crate::translate::LifecycleEvent::Respawn]
+        );
+        assert_eq!(ctx.current_dimension, "minecraft:the_nether");
+    }
+
+    #[test]
+    fn phase_control_packets_and_respawn_lifecycle_boundary() {
+        // 1. Server-received RESPAWN dropped by filter still queues LifecycleEvent::Respawn.
+        let mut reg1 = BridgeRegistry::new();
+        reg1.register_clientbound_play_packet_filter(
+            s2c_767::RESPAWN,
+            Arc::new(|_, _| crate::api::FilterAction::Drop),
+        );
+        let mut ctx1 = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx1.set_state(ProtocolState::Play);
+        let act1 = ctx1
+            .translate_s2c(s2c_767::RESPAWN, &make_respawn_payload(), &reg1)
+            .unwrap();
+        assert!(act1.forward.is_empty());
+        assert_eq!(
+            act1.lifecycle_events,
+            vec![crate::translate::LifecycleEvent::Respawn]
+        );
+
+        // 2. Synthetic RESPAWN or START_CONFIGURATION emitted by a filter on KEEP_ALIVE
+        //    must NOT queue Respawn lifecycle events or transition s2c_state.
+        let mut reg2 = BridgeRegistry::new();
+        reg2.register_clientbound_play_packet_filter(
+            s2c_767::KEEP_ALIVE,
+            Arc::new(|_, _| crate::api::FilterAction::Replace {
+                packets: vec![
+                    (s2c_767::RESPAWN, make_respawn_payload()),
+                    (s2c_767::START_CONFIGURATION, Vec::new()),
+                ],
+                replies: Vec::new(),
+            }),
+        );
+        let mut ctx2 = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx2.set_state(ProtocolState::Play);
+        let act2 = ctx2
+            .translate_s2c(s2c_767::KEEP_ALIVE, &[0; 8], &reg2)
+            .unwrap();
+        assert!(act2.lifecycle_events.is_empty());
+        assert_eq!(ctx2.s2c_state, ProtocolState::Play);
+        assert_eq!(act2.forward.len(), 1);
+        assert_eq!(act2.forward[0].0, s2c_777::RESPAWN);
+
+        // 3. Filter dropping START_CONFIGURATION cannot suppress it.
+        let mut reg3 = BridgeRegistry::new();
+        reg3.register_clientbound_play_packet_filter(
+            s2c_767::START_CONFIGURATION,
+            Arc::new(|_, _| crate::api::FilterAction::Drop),
+        );
+        let mut ctx3 = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx3.set_state(ProtocolState::Play);
+        let act3 = ctx3
+            .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg3)
+            .unwrap();
+        assert_eq!(ctx3.s2c_state, ProtocolState::Configuration);
+        assert_eq!(act3.forward[0].0, s2c_777::START_CONFIGURATION);
+        assert_eq!(
+            act3.lifecycle_events,
+            vec![crate::translate::LifecycleEvent::StartConfiguration]
         );
     }
 }

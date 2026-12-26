@@ -158,14 +158,19 @@ impl Drop for DisconnectGuard {
     fn drop(&mut self) {
         let info = lock_or_recover(&self.session).take();
         if let Some(info) = info {
-            if let Ok(reg) = global_registry().read() {
-                reg.fire_on_disconnect(&info);
+            let hooks = global_registry()
+                .read()
+                .map(|reg| reg.disconnect_hooks())
+                .unwrap_or_default();
+            for hook in hooks {
+                hook(&info);
             }
         }
     }
 }
 
 fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::Result<()> {
+    let _active_session = crate::vanilla_registries::enter_active_session();
     let _ = client_stream.set_nodelay(true);
     let server_addr = upstream.socket_addr();
     let server_stream = TcpStream::connect(&server_addr)?;
@@ -306,8 +311,12 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 if guard.is_none() {
                     *guard = Some(info.clone());
                     drop(guard);
-                    if let Ok(reg) = global_registry().read() {
-                        reg.fire_on_connect(&info);
+                    let hooks = global_registry()
+                        .read()
+                        .map(|reg| reg.connect_hooks())
+                        .unwrap_or_default();
+                    for hook in hooks {
+                        hook(&info);
                     }
                 }
             }
@@ -352,11 +361,18 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 break;
             };
             match tr.translate_s2c(packet_id, &payload, &reg) {
-                Ok(a) => Ok((a, tr.s2c_state)),
+                Ok(a) => {
+                    let lifecycle_session = if !a.lifecycle_events.is_empty() {
+                        Some(tr.session.clone())
+                    } else {
+                        None
+                    };
+                    Ok((a, tr.s2c_state, lifecycle_session))
+                }
                 Err(e) => Err((prev, e)),
             }
         };
-        let (actions, state_after) = match step {
+        let (actions, state_after, lifecycle_session) = match step {
             Ok(ok) => ok,
             Err((prev, e)) => {
                 eprintln!(
@@ -426,6 +442,23 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
 
         if let Some(new_threshold) = actions.set_compression {
             *lock_or_recover(&compression) = new_threshold;
+        }
+
+        if let Some(session_info) = lifecycle_session {
+            for event in actions.lifecycle_events {
+                let hooks = global_registry()
+                    .read()
+                    .map(|reg| match event {
+                        crate::translate::LifecycleEvent::Respawn => reg.respawn_hooks(),
+                        crate::translate::LifecycleEvent::StartConfiguration => {
+                            reg.start_configuration_hooks()
+                        }
+                    })
+                    .unwrap_or_default();
+                for hook in hooks {
+                    hook(&session_info);
+                }
+            }
         }
 
         if actions.disconnect_reason.is_some() {
@@ -1043,5 +1076,147 @@ mod tests {
 
         drop(client);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn lifecycle_hooks_can_register_channels_without_deadlocking_over_loopback() {
+        use crate::translate::play;
+        use crate::wire::{self, Writer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PLAYER: &str = "LockFreeHookTester";
+        let on_connect = Arc::new(AtomicUsize::new(0));
+        let on_respawn = Arc::new(AtomicUsize::new(0));
+        let on_reconfig = Arc::new(AtomicUsize::new(0));
+        let on_disconnect = Arc::new(AtomicUsize::new(0));
+
+        let c_cnt = Arc::clone(&on_connect);
+        let r_cnt = Arc::clone(&on_respawn);
+        let s_cnt = Arc::clone(&on_reconfig);
+        let d_cnt = Arc::clone(&on_disconnect);
+
+        let reg_chan = |tag: &'static str| {
+            crate::api::register_play_channel(
+                ChannelSpec::new(
+                    format!("locktest:{tag}"),
+                    "1",
+                    ChannelFlow::Bidirectional,
+                    true,
+                ),
+                |_, _, _| crate::api::PayloadAction::Handled,
+            );
+        };
+
+        let mut hooks = crate::api::SessionLifecycleHooks::default();
+        hooks.on_connect = Some(Arc::new(move |s| {
+            if s.player_name == PLAYER {
+                reg_chan("connect");
+                c_cnt.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        hooks.on_respawn = Some(Arc::new(move |s| {
+            if s.player_name == PLAYER {
+                reg_chan("respawn");
+                r_cnt.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        hooks.on_start_configuration = Some(Arc::new(move |s| {
+            if s.player_name == PLAYER {
+                reg_chan("reconfig");
+                s_cnt.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        hooks.on_disconnect = Some(Arc::new(move |s| {
+            if s.player_name == PLAYER {
+                reg_chan("disconnect");
+                d_cnt.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        crate::api::register_session_lifecycle_hooks(hooks);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = wire::read_frame(&mut sock, None).unwrap(); // Handshake
+            let _ = wire::read_frame(&mut sock, None).unwrap(); // Hello
+            let mut login_ok = Writer::new();
+            login_ok.bytes(&[0x42; 16]);
+            login_ok.string(PLAYER);
+            login_ok.varint(0);
+            login_ok.bool(false);
+            wire::write_frame(&mut sock, 0x02, &login_ok.data, None).unwrap();
+            let _ = wire::read_frame(&mut sock, None).unwrap(); // LoginAck
+            wire::write_frame(&mut sock, 0x03, &[], None).unwrap(); // FinishConfiguration
+            let _ = wire::read_frame(&mut sock, None).unwrap(); // FinishConfiguration Ack
+
+            // Send RESPAWN in Play.
+            let mut respawn = Writer::new();
+            respawn.varint(0); // dim_type
+            respawn.string("minecraft:overworld");
+            respawn.i64(0); // seed
+            respawn.u8(0); // game_type
+            respawn.i8(-1); // prev_game_type
+            respawn.bool(false); // is_debug
+            respawn.bool(false); // is_flat
+            respawn.bool(false); // has_death
+            respawn.varint(0); // portal_cooldown
+            respawn.u8(0); // data_to_keep
+            wire::write_frame(&mut sock, play::s2c_767::RESPAWN, &respawn.data, None).unwrap();
+
+            // Send START_CONFIGURATION in Play.
+            wire::write_frame(&mut sock, play::s2c_767::START_CONFIGURATION, &[], None).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+        let mut hello = Writer::new();
+        hello.string(PLAYER);
+        hello.bytes(&[0x42; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x02); // LoginSuccess
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap(); // LoginAck
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:payloads Query
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:menu_extra Query
+        let mut offer = Writer::new();
+        offer.string("sunrise:payloads");
+        offer.bytes(&[0x01, 0x01, 0x00]);
+        wire::write_frame(&mut client, 0x02, &offer.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // Offer
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x03); // Finish
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap(); // FinishAck -> enters Play
+
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, play::s2c_777::RESPAWN);
+        assert_eq!(
+            wire::read_frame(&mut client, None).unwrap().0,
+            play::s2c_777::START_CONFIGURATION
+        );
+        // Drain the two proactive reconfiguration queries.
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01);
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01);
+        drop(client);
+        server_thread.join().unwrap();
+
+        // Wait briefly for DisconnectGuard::drop on the proxy connection thread.
+        for _ in 0..50 {
+            if on_disconnect.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(on_connect.load(Ordering::SeqCst), 1);
+        assert_eq!(on_respawn.load(Ordering::SeqCst), 1);
+        assert_eq!(on_reconfig.load(Ordering::SeqCst), 1);
+        assert_eq!(on_disconnect.load(Ordering::SeqCst), 1);
     }
 }

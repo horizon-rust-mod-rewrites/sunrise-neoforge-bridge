@@ -456,7 +456,7 @@ pub fn translate_open_screen_767_to_777(
     let mut r = Reader::new(payload);
     let container_id = r.varint()?;
     let menu_767 = r.varint()?;
-    let Some(menu_777) = remap.remap_menu(menu_767).filter(|m| (0..=24).contains(m)) else {
+    let Some(menu_777) = remap.remap_menu(menu_767).filter(|&m| m >= 0) else {
         diag::warn_once(
             "unsupported_menu",
             &format!("menu_{menu_767}"),
@@ -917,6 +917,49 @@ mod tests {
         assert_eq!(
             cache.resolve_hashed_slot(0, Some(1), &Some(hashed_plain), &remap),
             plain.data
+        );
+    }
+
+    #[test]
+    fn open_screen_accepts_runtime_overridden_menu_id_above_24() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:menu": {
+                "entries": {
+                    "minecraft:furnace": { "protocol_id": 9104 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut remap = RemapTable::new();
+        remap.record_menu(30, "minecraft:furnace".into());
+        remap.record_menu(31, "mymod:custom_gui".into());
+
+        let mut p = Writer::new();
+        p.varint(7); // container_id
+        p.varint(30); // shifted furnace
+        p.u8(8); // NBT TAG_String ""
+        p.u16(0);
+        match translate_open_screen_767_to_777(&p.data, &remap).unwrap() {
+            OpenScreenOutcome::Forward(out) => {
+                let mut r = Reader::new(&out);
+                assert_eq!(r.varint().unwrap(), 7);
+                assert_eq!(r.varint().unwrap(), 9104);
+            }
+            OpenScreenOutcome::Unsupported { .. } => {
+                panic!("expected runtime-overridden vanilla menu 9104 to forward")
+            }
+        }
+
+        let mut unknown = Writer::new();
+        unknown.varint(8);
+        unknown.varint(31);
+        unknown.u8(8);
+        unknown.u16(0);
+        assert_eq!(
+            translate_open_screen_767_to_777(&unknown.data, &remap).unwrap(),
+            OpenScreenOutcome::Unsupported { container_id: 8 }
         );
     }
 }

@@ -530,10 +530,10 @@ pub fn translate_pick_item_from_block_777_to_767(
     let Some(&state_767) = recent_blocks.get(&pos) else {
         return Ok(None);
     };
-    let Some(block_name) = vanilla_registries::vanilla_block_name_from_state_767(state_767) else {
+    let Some(block_name) = remap.block_resource_name_from_state(state_767) else {
         return Ok(None);
     };
-    let Some(item_767) = remap.item_id_767_by_name(block_name) else {
+    let Some(item_767) = remap.item_id_767_by_name(&block_name) else {
         return Ok(None);
     };
     let Some(inv_slot) = containers.find_player_inv_slot_for_item_767(item_767) else {
@@ -725,7 +725,10 @@ pub fn translate_commands_767_to_777(
                         let _ = r.bytes(consumed)?;
                         let mut pw = Writer::with_capacity(1);
                         pw.varint(0); // brigadier:string SINGLE_WORD
-                        parser_777 = Some(5);
+                        parser_777 = Some(
+                            vanilla_registries::vanilla_command_arg_name_to_777("brigadier:string")
+                                .unwrap_or(5),
+                        );
                         parser_props = pw.data;
                     } else {
                         diag::warn_once(
@@ -1666,5 +1669,82 @@ mod tests {
         assert_eq!(r.string(64).unwrap(), "minecraft:air");
         assert_eq!(r.varint().unwrap(), 20);
         assert_eq!(crate::diag::count("cooldown_fallback", "item_9999"), 1);
+    }
+
+    #[test]
+    fn pick_item_from_block_resolves_shifted_and_drops_halted_states() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_counter("create".into(), std::sync::Arc::new(|_| Some(6)));
+
+        let mut remap = RemapTable::new();
+        remap.record_block_registry(0, "create:shaft".into());
+        remap.record_block_registry(1, "minecraft:dandelion".into()); // 767 state 2075 shifted to 6
+        remap.rebuild_block_states_from_registry(&reg);
+
+        let andesite_767 = remap.item_id_767_by_name("minecraft:andesite").unwrap();
+        let dandelion_767 = remap.item_id_767_by_name("minecraft:dandelion").unwrap();
+        let mut cache = containers::ContainerShadowCache::new();
+        // Hotbar slots 36 -> inv 0 (andesite), 37 -> inv 1 (dandelion).
+        for (slot, item_767) in [(36i16, andesite_767), (37i16, dandelion_767)] {
+            let mut set = Writer::new();
+            set.i8(0); // player inventory container
+            set.varint(1); // state_id
+            set.i16(slot);
+            set.varint(1); // count
+            set.varint(item_767);
+            set.varint(0);
+            set.varint(0);
+            let _ = containers::translate_container_set_slot_767_to_777(
+                &set.data,
+                &mut cache,
+                &remap,
+                &reg,
+            )
+            .unwrap();
+        }
+
+        let mut recent = HashMap::new();
+        recent.insert(10, 6); // dandelion under shifted registry (static 6 would be andesite!)
+        recent.insert(11, 1); // occupied by create:shaft (not stone!)
+
+        let mut pick_dandelion = Writer::new();
+        pick_dandelion.i64(10);
+        pick_dandelion.bool(false);
+        assert_eq!(
+            translate_pick_item_from_block_777_to_767(&pick_dandelion.data, &recent, &cache, &remap)
+                .unwrap(),
+            Some(vec![1])
+        );
+
+        let mut pick_shaft = Writer::new();
+        pick_shaft.i64(11);
+        pick_shaft.bool(false);
+        assert_eq!(
+            translate_pick_item_from_block_777_to_767(&pick_shaft.data, &recent, &cache, &remap)
+                .unwrap(),
+            None
+        );
+
+        // Halted cursor must return None for states at or beyond the unknown block.
+        let mut halted = RemapTable::new();
+        halted.record_block_registry(0, "minecraft:air".into());
+        halted.record_block_registry(1, "minecraft:future_unknown".into());
+        halted.record_block_registry(2, "minecraft:stone".into());
+        halted.rebuild_block_states_from_registry(&BridgeRegistry::new());
+        let mut recent_halted = HashMap::new();
+        recent_halted.insert(12, 2);
+        let mut pick_halted = Writer::new();
+        pick_halted.i64(12);
+        pick_halted.bool(false);
+        assert_eq!(
+            translate_pick_item_from_block_777_to_767(
+                &pick_halted.data,
+                &recent_halted,
+                &cache,
+                &halted
+            )
+            .unwrap(),
+            None
+        );
     }
 }

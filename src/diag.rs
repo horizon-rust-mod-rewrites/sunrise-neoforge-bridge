@@ -3,9 +3,50 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-fn counters() -> &'static Mutex<HashMap<String, usize>> {
-    static COUNTERS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-    COUNTERS.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_DIAG_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordOutcome {
+    First,
+    Repeated,
+    OverflowFirst,
+    OverflowSuppressed,
+}
+
+struct DiagStore {
+    counters: HashMap<String, usize>,
+    overflow_count: usize,
+}
+
+impl DiagStore {
+    fn new() -> Self {
+        Self {
+            counters: HashMap::new(),
+            overflow_count: 0,
+        }
+    }
+
+    fn record(&mut self, full_key: String, max_entries: usize) -> RecordOutcome {
+        if let Some(entry) = self.counters.get_mut(&full_key) {
+            *entry = entry.saturating_add(1);
+            return RecordOutcome::Repeated;
+        }
+        if self.counters.len() < max_entries {
+            self.counters.insert(full_key, 1);
+            return RecordOutcome::First;
+        }
+        self.overflow_count = self.overflow_count.saturating_add(1);
+        if self.overflow_count == 1 {
+            RecordOutcome::OverflowFirst
+        } else {
+            RecordOutcome::OverflowSuppressed
+        }
+    }
+}
+
+fn counters() -> &'static Mutex<DiagStore> {
+    static COUNTERS: OnceLock<Mutex<DiagStore>> = OnceLock::new();
+    COUNTERS.get_or_init(|| Mutex::new(DiagStore::new()))
 }
 
 fn format_key(category: &str, key: &str) -> String {
@@ -17,12 +58,14 @@ fn format_key(category: &str, key: &str) -> String {
 pub fn warn_once(category: &str, key: &str, message: &str) {
     let full_key = format_key(category, key);
     let mut guard = counters().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.entry(full_key).or_insert(0);
-    *entry = entry.saturating_add(1);
-    let is_first = *entry == 1;
+    let outcome = guard.record(full_key, MAX_DIAG_ENTRIES);
     drop(guard);
-    if is_first {
-        eprintln!("[nf-bridge] {message}");
+    match outcome {
+        RecordOutcome::First => eprintln!("[nf-bridge] {message}"),
+        RecordOutcome::OverflowFirst => eprintln!(
+            "[nf-bridge] diagnostic key table reached capacity ({MAX_DIAG_ENTRIES}); suppressing distinct-key tracking for further new anomalies"
+        ),
+        RecordOutcome::Repeated | RecordOutcome::OverflowSuppressed => {}
     }
 }
 
@@ -31,7 +74,7 @@ pub fn warn_once(category: &str, key: &str, message: &str) {
 pub fn count(category: &str, key: &str) -> usize {
     let full_key = format_key(category, key);
     let guard = counters().lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(&full_key).copied().unwrap_or(0)
+    guard.counters.get(&full_key).copied().unwrap_or(0)
 }
 
 /// Reset a single diagnostic counter key (for deterministic unit tests).
@@ -39,7 +82,7 @@ pub fn count(category: &str, key: &str) -> usize {
 pub fn reset_key(category: &str, key: &str) {
     let full_key = format_key(category, key);
     let mut guard = counters().lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(&full_key);
+    guard.counters.remove(&full_key);
 }
 
 #[cfg(test)]
@@ -60,5 +103,32 @@ mod tests {
 
         reset_key(cat, key);
         assert_eq!(count(cat, key), 0);
+    }
+
+    #[test]
+    fn diag_store_bounds_distinct_keys_and_logs_overflow_once() {
+        let mut store = DiagStore::new();
+        assert_eq!(store.record("cat:a".into(), 2), RecordOutcome::First);
+        assert_eq!(store.record("cat:a".into(), 2), RecordOutcome::Repeated);
+        assert_eq!(store.record("cat:b".into(), 2), RecordOutcome::First);
+        assert_eq!(store.counters.len(), 2);
+
+        // Existing keys still increment when at capacity.
+        assert_eq!(store.record("cat:b".into(), 2), RecordOutcome::Repeated);
+        assert_eq!(store.counters.get("cat:b").copied(), Some(2));
+
+        // New keys past capacity are not inserted and emit overflow warning once.
+        assert_eq!(
+            store.record("cat:c".into(), 2),
+            RecordOutcome::OverflowFirst
+        );
+        assert_eq!(
+            store.record("cat:d".into(), 2),
+            RecordOutcome::OverflowSuppressed
+        );
+        assert_eq!(store.counters.len(), 2);
+        assert!(!store.counters.contains_key("cat:c"));
+        assert!(!store.counters.contains_key("cat:d"));
+        assert_eq!(store.overflow_count, 2);
     }
 }

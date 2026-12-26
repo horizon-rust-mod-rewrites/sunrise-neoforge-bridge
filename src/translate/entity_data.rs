@@ -765,9 +765,23 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                 let level = r.varint()?;
                 if let Some((idx, ser)) = target {
                     emit_entry_header(&mut w, idx, ser);
-                    // Sunrise wire order for villager_type is alphabetical (plains = 2); profession none = 0.
-                    w.varint(remap.remap_villager_type(v_type).unwrap_or(2));
-                    w.varint(remap.remap_villager_profession(profession).unwrap_or(0));
+                    // Resolve fallbacks through runtime registry (static defaults: plains = 2, none = 0).
+                    let mapped_type = remap.remap_villager_type(v_type).unwrap_or_else(|| {
+                        crate::vanilla_registries::vanilla_villager_type_name_to_777(
+                            "minecraft:plains",
+                        )
+                        .unwrap_or(2)
+                    });
+                    let mapped_prof = remap.remap_villager_profession(profession).unwrap_or_else(
+                        || {
+                            crate::vanilla_registries::vanilla_villager_profession_name_to_777(
+                                "minecraft:none",
+                            )
+                            .unwrap_or(0)
+                        },
+                    );
+                    w.varint(mapped_type);
+                    w.varint(mapped_prof);
                     w.varint(level);
                 }
             }
@@ -1702,6 +1716,41 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn villager_data_fallbacks_respect_runtime_registry_overrides() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:villager_type": { "entries": { "minecraft:plains": { "protocol_id": 5 } } },
+            "minecraft:villager_profession": { "entries": { "minecraft:none": { "protocol_id": 4 } } }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut remap = RemapTable::new();
+        remap.record_villager_type(50, "mymod:sky".into());
+        remap.record_villager_profession(60, "mymod:alchemist".into());
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        src.varint(19);
+        src.u8(18);
+        src.varint(ser_767::VILLAGER_DATA);
+        src.varint(50);
+        src.varint(60);
+        src.varint(2);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 19);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), ser_777::VILLAGER_DATA);
+        assert_eq!(r.varint().unwrap(), 5); // runtime plains
+        assert_eq!(r.varint().unwrap(), 4); // runtime none
+        assert_eq!(r.varint().unwrap(), 2);
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }

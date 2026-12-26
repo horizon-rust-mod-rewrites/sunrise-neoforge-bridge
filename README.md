@@ -145,7 +145,7 @@ Every public signature uses only `std` types and `#[non_exhaustive]` bridge stru
 
 ### Content Mappers & Codec Hooks
 - `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`) / `register_contextual_block_mapper(namespace, mapper)`
-- `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Without it a block counts as one state, and the names of the modded blocks after it are wrong if it has more.
+- `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Block-state reconstruction stops at the first uncounted modded block so later blocks do not receive reconstructed state ranges until its counter is supplied (retaining one initial state only for an uncounted trailing modded block when no vanilla block follows).
 - `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_extended_item_mapper(namespace, mapper)` returning `MappedItem` (with optional synthesized `ITEM_NAME`, appended `LORE`, and `EquippableSlot`)
 - `register_entity_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_contextual_entity_mapper(namespace, mapper)`
 - `register_data_component_decoder`, `register_particle_option_decoder`, `register_command_argument_skipper`, `register_entity_interact_mode`
@@ -163,8 +163,8 @@ Namespace mappers always take precedence over fallback mappers; fallback mappers
 
 ### Session Lifecycle, Runtime Registries & Server Matchers
 - `SessionInfo` (`#[non_exhaustive]`): `server_address: String`, `player_name: String`, `player_uuid: [u8; 16]`, `connection_id: u64`
-- `register_session_hooks(on_connect, on_disconnect)`, `register_session_respawn_hook`, `register_session_reconfigure_hook`, `register_session_lifecycle_hooks`
-- `load_sunrise_registries_json(path)` / `load_sunrise_registries_json_str(json)` (or set `SUNRISE_REGISTRIES_JSON`) to guard against ID drift and apply runtime overrides
+- `register_session_hooks(on_connect, on_disconnect)`, `register_session_respawn_hook`, `register_session_reconfigure_hook`, `register_session_lifecycle_hooks` (invoked outside registry and translator locks)
+- `load_sunrise_registries_json(path)` / `load_sunrise_registries_json_str(json)` (or set `SUNRISE_REGISTRIES_JSON`) to guard against ID drift and apply runtime overrides. Must be called at startup or while no bridged sessions are active (returns `Err` during an active session).
 - `register_server_matcher(matcher)`: optional predicate `Fn(&str) -> Option<String>` to intercept custom server addresses without requiring the `nf://` prefix.
 
 ---
