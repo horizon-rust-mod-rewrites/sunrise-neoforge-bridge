@@ -17,24 +17,56 @@
 use std::collections::HashMap;
 
 use crate::api::BridgeRegistry;
+use crate::diag;
 use crate::remap::RemapTable;
-use crate::translate::{item, text};
-use crate::vanilla_registries::{map_vanilla_item_777_to_767, map_vanilla_menu_767_to_777};
+use crate::translate::{item, item_hash, text};
 use crate::wire::{Reader, WireResult, Writer};
 
+/// Sunrise `26.3` (`777`) Play packet IDs emitted by `translate_container_set_slot_767_to_777`.
+pub const S2C_777_CONTAINER_SET_SLOT: i32 = 20;
+pub const S2C_777_SET_CURSOR_ITEM: i32 = 98;
+pub const S2C_777_SET_PLAYER_INVENTORY: i32 = 110;
+
 /// Maximum slot index stored per container in the shadow cache.
-const MAX_CACHED_SLOT_INDEX: usize = 512;
+const MAX_CACHED_SLOT_INDEX: usize = 1024;
 
 /// Maximum `changed_slots` entries allowed in `CONTAINER_CLICK` (MC 1.21.1 `agx` and Sunrise `ChangedSlots`).
 const MAX_CHANGED_SLOTS: usize = 128;
 
-/// Cached authoritative `767` wire bytes paired with the translated `777` identity.
+/// Outcome of translating `OPEN_SCREEN` (`767` `0x33` -> `777` `60`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenScreenOutcome {
+    Forward(Vec<u8>),
+    Unsupported { container_id: i32 },
+}
+
+/// Convert a MC `1.21.1` `Inventory` slot index (`window_id == -2`) into the corresponding
+/// `InventoryMenu` (container `0`) slot index.
+///
+/// Mapping:
+/// - `0..=8` (hotbar) -> `36..=44`
+/// - `9..=35` (main inventory) -> `9..=35`
+/// - `36..=39` (armor feet..head) -> `8..=5`
+/// - `40` (offhand) -> `45`
+pub fn player_inv_slot_to_menu_slot(slot: i16) -> Option<usize> {
+    match slot {
+        0..=8 => Some(36 + slot as usize),
+        9..=35 => Some(slot as usize),
+        36..=39 => Some((44 - slot) as usize),
+        40 => Some(45),
+        _ => None,
+    }
+}
+
+/// Cached authoritative `767` wire bytes paired with the translated `777` identity and patch hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedSlot {
     /// Exact bytes representing the optional slot in MC `1.21.1` (`767`) wire format.
     pub raw_767: Vec<u8>,
     /// `(item_id_777, count)` for non-empty items, or `None` for empty/desynced slots.
     pub item_777: Option<(i32, i32)>,
+    /// Persistent `777` component patch fingerprint for `HashedSlot` disambiguation.
+    pub fingerprint: item_hash::ComponentFingerprint,
 }
 
 impl Default for CachedSlot {
@@ -48,6 +80,7 @@ impl CachedSlot {
         Self {
             raw_767: vec![0],
             item_777: None,
+            fingerprint: item_hash::ComponentFingerprint::empty(),
         }
     }
 
@@ -56,6 +89,7 @@ impl CachedSlot {
             Self {
                 raw_767: meta.raw_767,
                 item_777: meta.item_777,
+                fingerprint: meta.fingerprint,
             }
         } else {
             Self::empty()
@@ -100,17 +134,26 @@ impl ContainerShadowCache {
         self.carried_item = carried;
     }
 
-    /// Update a single cached slot (`-1` = carried cursor, `-2` = player inventory container `0`).
+    /// Update a single cached slot (`-1` = carried cursor, `-2` = player inventory mapped into container `0`).
     pub fn set_slot(&mut self, container_id: i32, slot: i16, entry: CachedSlot) {
         if container_id == -1 {
             self.carried_item = entry;
             return;
         }
-        let target_container = if container_id == -2 { 0 } else { container_id };
-        if slot < 0 || (slot as usize) >= MAX_CACHED_SLOT_INDEX {
+        let (target_container, idx) = if container_id == -2 {
+            let Some(mapped) = player_inv_slot_to_menu_slot(slot) else {
+                return;
+            };
+            (0, mapped)
+        } else {
+            if slot < 0 || (slot as usize) >= MAX_CACHED_SLOT_INDEX {
+                return;
+            }
+            (container_id, slot as usize)
+        };
+        if idx >= MAX_CACHED_SLOT_INDEX {
             return;
         }
-        let idx = slot as usize;
         let slots = self.containers.entry(target_container).or_default();
         if idx >= slots.len() {
             slots.resize_with(idx + 1, CachedSlot::empty);
@@ -118,19 +161,37 @@ impl ContainerShadowCache {
         slots[idx] = entry;
     }
 
+    /// Search player inventory (`container 0`) for a slot holding `item_767`, returning the
+    /// MC `1.21.1` `Inventory` slot index (`0..=8` hotbar checked first, then `9..=35`).
+    pub fn find_player_inv_slot_for_item_767(&self, item_767: i32) -> Option<i32> {
+        let slots = self.containers.get(&0)?;
+        for menu_idx in 36..=44 {
+            if slot_has_item_767(slots.get(menu_idx), item_767) {
+                return Some((menu_idx - 36) as i32);
+            }
+        }
+        for menu_idx in 9..=35 {
+            if slot_has_item_767(slots.get(menu_idx), item_767) {
+                return Some(menu_idx as i32);
+            }
+        }
+        None
+    }
+
     /// Reconstruct a `767` optional `Slot` wire payload from a `777` `HashedSlot`.
     ///
     /// Lookup priority:
-    /// 1. Exact `(item_id_777, count)` match: `(container_id, slot_idx)` -> `carried_item`
-    ///    -> `containers[container_id]` -> `containers[0]` -> all other containers.
-    /// 2. Same `item_id_777` match with the leading `count` VarInt rewritten (preserves all
-    ///    components across stack splits/merges) in the same priority order.
-    /// 3. Reverse-remapped vanilla item ID with empty component patch, or `[0]` (air) if unmappable.
+    /// 1. Exact `(item_id_777, count)` AND `fingerprint.matches_hashed(h)`.
+    /// 2. Same `item_id_777` AND `fingerprint.matches_hashed(h)` with count rewritten.
+    /// 3. Exact `(item_id_777, count)` fallback.
+    /// 4. Same `item_id_777` fallback with count rewritten.
+    /// 5. `remap.remap_item_777_to_767(item_id_777)` with empty patch, or `[0]` (air).
     pub fn resolve_hashed_slot(
         &self,
         container_id: i32,
         slot_idx: Option<i16>,
         hashed: &Option<item::HashedSlot777>,
+        remap: &RemapTable,
     ) -> Vec<u8> {
         let Some(h) = hashed else {
             return vec![0];
@@ -140,7 +201,25 @@ impl ContainerShadowCache {
         }
 
         let target = (h.item_id_777, h.count);
-        if let Some(slot) = self.find_slot(container_id, slot_idx, |entry| entry.item_777 == Some(target)) {
+        if let Some(slot) = self.find_slot(container_id, slot_idx, |entry| {
+            entry.item_777 == Some(target) && entry.fingerprint.matches_hashed(h)
+        }) {
+            return slot.raw_767.clone();
+        }
+
+        if let Some(slot) = self.find_slot(container_id, slot_idx, |entry| {
+            entry.item_777.is_some_and(|(id, _)| id == h.item_id_777)
+                && entry.raw_767.len() > 1
+                && entry.fingerprint.matches_hashed(h)
+        }) {
+            if let Some(rewritten) = rewrite_slot_count(&slot.raw_767, h.count) {
+                return rewritten;
+            }
+        }
+
+        if let Some(slot) =
+            self.find_slot(container_id, slot_idx, |entry| entry.item_777 == Some(target))
+        {
             return slot.raw_767.clone();
         }
 
@@ -152,7 +231,7 @@ impl ContainerShadowCache {
             }
         }
 
-        let Some(item_767) = map_vanilla_item_777_to_767(h.item_id_777) else {
+        let Some(item_767) = remap.remap_item_777_to_767(h.item_id_777) else {
             return vec![0];
         };
         if item_767 <= 0 {
@@ -210,6 +289,20 @@ impl ContainerShadowCache {
     }
 }
 
+fn slot_has_item_767(slot: Option<&CachedSlot>, item_767: i32) -> bool {
+    let Some(slot) = slot else {
+        return false;
+    };
+    let mut r = Reader::new(&slot.raw_767);
+    let Ok(count) = r.varint() else {
+        return false;
+    };
+    if count <= 0 {
+        return false;
+    }
+    r.varint().ok() == Some(item_767)
+}
+
 fn rewrite_slot_count(raw_767: &[u8], new_count: i32) -> Option<Vec<u8>> {
     let mut r = Reader::new(raw_767);
     let _old_count = r.varint().ok()?;
@@ -224,7 +317,7 @@ fn rewrite_slot_count(raw_767: &[u8], new_count: i32) -> Option<Vec<u8>> {
 ///
 /// If an unknown/modded component forces draining the remaining buffer, trailing slots
 /// (plus the carried slot) are padded with empty `0` slots so multi-slot packets never
-/// trigger a fatal `UnexpectedEof`.
+/// trigger a fatal `UnexpectedEof`, and a deduplicated warning is logged.
 pub fn translate_container_set_content_767_to_777(
     payload: &[u8],
     cache: &mut ContainerShadowCache,
@@ -234,18 +327,27 @@ pub fn translate_container_set_content_767_to_777(
     let mut r = Reader::new(payload);
     let window_id = i32::from(r.u8()?); // readUnsignedByte in MC 1.21.1 `acp`
     let state_id = r.varint()?;
-    let slot_count = r.count(256)?;
+    let slot_count = r.count(1024)?;
 
     let mut w = Writer::with_capacity(payload.len());
     w.varint(window_id); // 777 uses VarInt container_id
     w.varint(state_id);
     w.varint(slot_count as i32);
 
-    let mut cached_slots = Vec::with_capacity(slot_count);
+    let mut cached_slots = Vec::with_capacity(slot_count.min(128));
     let mut synced = true;
-    for _ in 0..slot_count {
+    for slot_idx in 0..slot_count {
         if synced {
             let meta = item::translate_slot_767_to_777_with_meta(&mut r, &mut w, remap, registry)?;
+            if !meta.synced {
+                diag::warn_once(
+                    "container_set_content_truncated",
+                    &format!("window_{window_id}"),
+                    &format!(
+                        "CONTAINER_SET_CONTENT for window {window_id} truncated at slot {slot_idx}/{slot_count} due to unknown component; padding remaining slots as empty"
+                    ),
+                );
+            }
             synced = meta.synced;
             cached_slots.push(CachedSlot::from_translated(meta));
         } else {
@@ -266,27 +368,40 @@ pub fn translate_container_set_content_767_to_777(
     Ok(w.data)
 }
 
-/// Translate `ContainerSetSlot` (`767` `0x15` -> `777` `20`), updating `cache` with the
-/// synced `767` raw slot bytes.
+/// Translate `ContainerSetSlot` (`767` `0x15`) into Sunrise `777`:
+/// - `window_id == -1` -> `SET_CURSOR_ITEM` (`98`, just the `Slot`)
+/// - `window_id == -2` -> `SET_PLAYER_INVENTORY` (`110`, `VarInt(slot) + Slot`)
+/// - `window_id >= 0` -> `CONTAINER_SET_SLOT` (`20`, `VarInt(window_id) + VarInt(state_id) + i16(slot) + Slot`)
 pub fn translate_container_set_slot_767_to_777(
     payload: &[u8],
     cache: &mut ContainerShadowCache,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<(i32, Vec<u8>)> {
     let mut r = Reader::new(payload);
     let window_id = i32::from(r.i8()?); // readByte in MC 1.21.1 `acr` (-1 cursor, -2 inventory)
     let state_id = r.varint()?;
     let slot = r.i16()?;
 
-    let mut w = Writer::with_capacity(payload.len() + 4);
-    w.varint(window_id); // 777 uses VarInt container_id
-    w.varint(state_id);
-    w.i16(slot);
-
-    let meta = item::translate_slot_767_to_777_with_meta(&mut r, &mut w, remap, registry)?;
+    let mut slot_w = Writer::with_capacity(payload.len() + 4);
+    let meta = item::translate_slot_767_to_777_with_meta(&mut r, &mut slot_w, remap, registry)?;
     cache.set_slot(window_id, slot, CachedSlot::from_translated(meta));
-    Ok(w.data)
+
+    if window_id == -1 {
+        Ok((S2C_777_SET_CURSOR_ITEM, slot_w.data))
+    } else if window_id == -2 {
+        let mut w = Writer::with_capacity(slot_w.data.len() + 5);
+        w.varint(i32::from(slot));
+        w.bytes(&slot_w.data);
+        Ok((S2C_777_SET_PLAYER_INVENTORY, w.data))
+    } else {
+        let mut w = Writer::with_capacity(slot_w.data.len() + 12);
+        w.varint(window_id);
+        w.varint(state_id);
+        w.i16(slot);
+        w.bytes(&slot_w.data);
+        Ok((S2C_777_CONTAINER_SET_SLOT, w.data))
+    }
 }
 
 /// Translate `ContainerClick` (`777` `18` -> `767` `0x0E`), narrowing `container` to `u8`
@@ -294,6 +409,7 @@ pub fn translate_container_set_slot_767_to_777(
 pub fn translate_container_click_777_to_767(
     payload: &[u8],
     cache: &ContainerShadowCache,
+    remap: &RemapTable,
 ) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
     let container_id = r.varint()?;
@@ -319,36 +435,49 @@ pub fn translate_container_click_777_to_767(
     for _ in 0..changed_len {
         let changed_slot = r.i16()?;
         let hashed = item::read_hashed_slot_777(&mut r)?;
-        let resolved = cache.resolve_hashed_slot(container_id, Some(changed_slot), &hashed);
+        let resolved = cache.resolve_hashed_slot(container_id, Some(changed_slot), &hashed, remap);
         w.i16(changed_slot);
         w.bytes(&resolved);
     }
 
     let carried_hashed = item::read_hashed_slot_777(&mut r)?;
-    let resolved_carried = cache.resolve_hashed_slot(container_id, None, &carried_hashed);
+    let resolved_carried = cache.resolve_hashed_slot(container_id, None, &carried_hashed, remap);
     w.bytes(&resolved_carried);
 
     Ok(w.data)
 }
 
-/// Translate `OpenScreen` (`767` `0x33` -> `777` `60`), remapping `menu` and rewriting `title`.
-pub fn translate_open_screen_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+/// Translate `OpenScreen` (`767` `0x33` -> `777` `60`), remapping `menu` via [`RemapTable`]
+/// and rewriting `title`. Returns [`OpenScreenOutcome::Unsupported`] for non-vanilla/unknown menus.
+pub fn translate_open_screen_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+) -> WireResult<OpenScreenOutcome> {
     let mut r = Reader::new(payload);
     let container_id = r.varint()?;
     let menu_767 = r.varint()?;
-    let menu_777 = map_vanilla_menu_767_to_777(menu_767).unwrap_or(menu_767);
+    let Some(menu_777) = remap.remap_menu(menu_767).filter(|&m| m >= 0) else {
+        diag::warn_once(
+            "unsupported_menu",
+            &format!("menu_{menu_767}"),
+            &format!(
+                "dropping OPEN_SCREEN for unsupported/modded menu id {menu_767} (container {container_id})"
+            ),
+        );
+        return Ok(OpenScreenOutcome::Unsupported { container_id });
+    };
 
     let mut w = Writer::with_capacity(payload.len() + 8);
     w.varint(container_id);
     w.varint(menu_777);
     text::translate_text_component_767_to_777(&mut r, &mut w)?;
-    Ok(w.data)
+    Ok(OpenScreenOutcome::Forward(w.data))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vanilla_registries::vanilla_item_name_to_777;
+    use crate::vanilla_registries::{map_vanilla_item_777_to_767, vanilla_item_name_to_777};
     use crate::wire::{read_nbt_value, write_nbt_value, NbtValue};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -465,13 +594,13 @@ mod tests {
         cursor_pkt.i16(-1);
         let new_cursor_767 = build_rich_767_slot(10, 3, "CursorGem", 2);
         cursor_pkt.bytes(&new_cursor_767);
-        let cursor_out =
+        let (cursor_id, cursor_out) =
             translate_container_set_slot_767_to_777(&cursor_pkt.data, &mut cache, &remap, &reg)
                 .unwrap();
+        assert_eq!(cursor_id, S2C_777_SET_CURSOR_ITEM);
         let mut sr = Reader::new(&cursor_out);
-        assert_eq!(sr.varint().unwrap(), -1);
-        assert_eq!(sr.varint().unwrap(), 12);
-        assert_eq!(sr.i16().unwrap(), -1);
+        assert_eq!(sr.varint().unwrap(), 3); // count
+        assert_eq!(sr.varint().unwrap(), 10); // item_id
 
         let mut inv_pkt = Writer::new();
         inv_pkt.i8(-2);
@@ -481,13 +610,14 @@ mod tests {
         inv_pkt.varint(10);
         inv_pkt.varint(0);
         inv_pkt.varint(0);
-        let inv_out =
+        let (inv_id, inv_out) =
             translate_container_set_slot_767_to_777(&inv_pkt.data, &mut cache, &remap, &reg)
                 .unwrap();
+        assert_eq!(inv_id, S2C_777_SET_PLAYER_INVENTORY);
         let mut ir = Reader::new(&inv_out);
-        assert_eq!(ir.varint().unwrap(), -2);
-        assert_eq!(ir.varint().unwrap(), 13);
-        assert_eq!(ir.i16().unwrap(), 9);
+        assert_eq!(ir.varint().unwrap(), 9); // slot
+        assert_eq!(ir.varint().unwrap(), 64); // count
+        assert_eq!(ir.varint().unwrap(), 10); // item_id
 
         // ContainerClick on container 200? Here test container 5 with:
         // - changed slot 0: exact match for rich_slot_767 (69, count 4) -> byte-identical 767 slot!
@@ -516,9 +646,21 @@ mod tests {
         write_hashed_slot(&mut click, Some((uncached_777, 16)), &[], &[]);
         click.i16(4);
         write_hashed_slot(&mut click, Some((999_999, 1)), &[], &[]);
-        write_hashed_slot(&mut click, Some((10, 3)), &[], &[]);
+        let carried_added: Vec<(i32, i32)> = cache
+            .carried_item
+            .fingerprint
+            .added
+            .iter()
+            .filter_map(|&(id, h)| h.map(|hash| (id, hash)))
+            .collect();
+        write_hashed_slot(
+            &mut click,
+            Some((10, 3)),
+            &carried_added,
+            &cache.carried_item.fingerprint.removed,
+        );
 
-        let out = translate_container_click_777_to_767(&click.data, &cache).unwrap();
+        let out = translate_container_click_777_to_767(&click.data, &cache, &remap).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.u8().unwrap(), 5);
         assert_eq!(r.varint().unwrap(), 14);
@@ -578,7 +720,7 @@ mod tests {
         click.varint(0);
         write_hashed_slot(&mut click, None, &[], &[]);
 
-        let out = translate_container_click_777_to_767(&click.data, &cache).unwrap();
+        let out = translate_container_click_777_to_767(&click.data, &cache, &RemapTable::new()).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.u8().unwrap(), 200);
         assert_eq!(r.varint().unwrap(), 3);
@@ -603,7 +745,7 @@ mod tests {
         title.insert("clickEvent".to_owned(), NbtValue::Compound(click));
         write_nbt_value(&mut w, &NbtValue::Compound(title));
 
-        let out = translate_open_screen_767_to_777(&w.data).unwrap();
+        let OpenScreenOutcome::Forward(out) = translate_open_screen_767_to_777(&w.data, &RemapTable::new()).unwrap() else { panic!("expected forward") };
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 7);
         assert_eq!(r.varint().unwrap(), 2);
@@ -637,5 +779,187 @@ mod tests {
 
         let _ = translate_container_set_slot_767_to_777(&pkt.data, &mut cache, &remap, &reg).unwrap();
         assert_eq!(cache.containers[&0][3], CachedSlot::empty());
+    }
+
+    #[test]
+    fn maps_player_inventory_slots_into_menu_zero_and_matches_click() {
+        assert_eq!(player_inv_slot_to_menu_slot(0), Some(36));
+        assert_eq!(player_inv_slot_to_menu_slot(8), Some(44));
+        assert_eq!(player_inv_slot_to_menu_slot(9), Some(9));
+        assert_eq!(player_inv_slot_to_menu_slot(35), Some(35));
+        assert_eq!(player_inv_slot_to_menu_slot(36), Some(8)); // boots
+        assert_eq!(player_inv_slot_to_menu_slot(39), Some(5)); // helmet
+        assert_eq!(player_inv_slot_to_menu_slot(40), Some(45)); // offhand
+        assert_eq!(player_inv_slot_to_menu_slot(41), None);
+        assert_eq!(player_inv_slot_to_menu_slot(-1), None);
+
+        let reg = BridgeRegistry::new();
+        let remap = RemapTable::new();
+        let mut cache = ContainerShadowCache::new();
+        let mut pkt = Writer::new();
+        pkt.i8(-2);
+        pkt.varint(1);
+        pkt.i16(0); // hotbar 0 -> menu slot 36
+        let rich = build_rich_767_slot(42, 1, "HotbarBlade", 3);
+        pkt.bytes(&rich);
+        let (pkt_id, out) =
+            translate_container_set_slot_767_to_777(&pkt.data, &mut cache, &remap, &reg).unwrap();
+        assert_eq!(pkt_id, S2C_777_SET_PLAYER_INVENTORY);
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 69);
+        assert_eq!(cache.containers[&0][36].raw_767, rich);
+
+        // Normal window_id >= 0 stays on CONTAINER_SET_SLOT (20).
+        let mut win = Writer::new();
+        win.i8(2);
+        win.varint(9);
+        win.i16(1);
+        win.varint(0);
+        let (wid, _) =
+            translate_container_set_slot_767_to_777(&win.data, &mut cache, &remap, &reg).unwrap();
+        assert_eq!(wid, S2C_777_CONTAINER_SET_SLOT);
+    }
+
+    #[test]
+    fn container_set_content_accepts_300_slots() {
+        let reg = BridgeRegistry::new();
+        let remap = RemapTable::new();
+        let mut cache = ContainerShadowCache::new();
+        let mut content = Writer::new();
+        content.u8(4);
+        content.varint(2);
+        content.varint(300);
+        for _ in 0..300 {
+            content.varint(0); // empty
+        }
+        content.varint(0); // empty carried
+        let out = translate_container_set_content_767_to_777(&content.data, &mut cache, &remap, &reg)
+            .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 4);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 300);
+        assert_eq!(cache.containers[&4].len(), 300);
+    }
+
+    #[test]
+    fn resolve_hashed_slot_disambiguates_same_777_id_by_component_hashes() {
+        let reg = BridgeRegistry::new();
+        let remap = RemapTable::new();
+        let mut cache = ContainerShadowCache::new();
+
+        // Two distinct items in container 0 sharing vanilla 777 ID 69 (item 42):
+        // slot 0: plain stack
+        // slot 1: damaged & named stack
+        let mut plain = Writer::new();
+        plain.varint(1);
+        plain.varint(42);
+        plain.varint(0);
+        plain.varint(0);
+        let rich_a = build_rich_767_slot(42, 1, "RelicA", 5);
+        let rich_b = build_rich_767_slot(42, 1, "RelicB", 9);
+
+        let mut content = Writer::new();
+        content.u8(0);
+        content.varint(1);
+        content.varint(3);
+        content.bytes(&plain.data);
+        content.bytes(&rich_a);
+        content.bytes(&rich_b);
+        content.varint(0);
+        let _ = translate_container_set_content_767_to_777(&content.data, &mut cache, &remap, &reg)
+            .unwrap();
+
+        let hashes_for = |slot: &CachedSlot| {
+            let added: Vec<(i32, i32)> = slot
+                .fingerprint
+                .added
+                .iter()
+                .map(|&(id, h)| (id, h.unwrap_or(0)))
+                .collect();
+            (added, slot.fingerprint.removed.clone())
+        };
+        let (a_added, a_removed) = hashes_for(&cache.containers[&0][1]);
+        let (b_added, b_removed) = hashes_for(&cache.containers[&0][2]);
+        assert_ne!(a_added, b_added);
+
+        // Asking for RelicB at mismatched slot index 0 still picks RelicB via hash match.
+        let hashed_b = item::HashedSlot777 {
+            item_id_777: 69,
+            count: 1,
+            added_hashes: b_added.into_iter().collect(),
+            removed: b_removed,
+        };
+        assert_eq!(
+            cache.resolve_hashed_slot(0, Some(0), &Some(hashed_b), &remap),
+            rich_b
+        );
+        // Asking for RelicA picks RelicA.
+        let hashed_a = item::HashedSlot777 {
+            item_id_777: 69,
+            count: 1,
+            added_hashes: a_added.into_iter().collect(),
+            removed: a_removed,
+        };
+        assert_eq!(
+            cache.resolve_hashed_slot(0, Some(2), &Some(hashed_a), &remap),
+            rich_a
+        );
+        // Asking for empty hashes picks plain stack.
+        let hashed_plain = item::HashedSlot777 {
+            item_id_777: 69,
+            count: 1,
+            added_hashes: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert_eq!(
+            cache.resolve_hashed_slot(0, Some(1), &Some(hashed_plain), &remap),
+            plain.data
+        );
+    }
+
+    #[test]
+    fn open_screen_accepts_runtime_overridden_menu_id_above_24() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:menu": {
+                "entries": {
+                    "minecraft:furnace": { "protocol_id": 9104 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut remap = RemapTable::new();
+        remap.record_menu(30, "minecraft:furnace".into());
+        remap.record_menu(31, "mymod:custom_gui".into());
+
+        let mut p = Writer::new();
+        p.varint(7); // container_id
+        p.varint(30); // shifted furnace
+        p.u8(8); // NBT TAG_String ""
+        p.u16(0);
+        match translate_open_screen_767_to_777(&p.data, &remap).unwrap() {
+            OpenScreenOutcome::Forward(out) => {
+                let mut r = Reader::new(&out);
+                assert_eq!(r.varint().unwrap(), 7);
+                assert_eq!(r.varint().unwrap(), 9104);
+            }
+            OpenScreenOutcome::Unsupported { .. } => {
+                panic!("expected runtime-overridden vanilla menu 9104 to forward")
+            }
+        }
+
+        let mut unknown = Writer::new();
+        unknown.varint(8);
+        unknown.varint(31);
+        unknown.u8(8);
+        unknown.u16(0);
+        assert_eq!(
+            translate_open_screen_767_to_777(&unknown.data, &remap).unwrap(),
+            OpenScreenOutcome::Unsupported { container_id: 8 }
+        );
     }
 }

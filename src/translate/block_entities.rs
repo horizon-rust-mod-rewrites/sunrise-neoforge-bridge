@@ -16,6 +16,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::diag;
+use crate::remap::RemapTable;
 use crate::translate::text;
 use crate::vanilla_registries::map_vanilla_block_entity_type_767_to_777;
 use crate::wire::{read_nbt_value, write_nbt_value, NbtValue, Reader, WireResult, Writer};
@@ -71,6 +73,7 @@ const MAX_ITEM_DEPTH: usize = 64;
 /// - `>= 44` (unmapped modded types) -> `None` (dropped to avoid colliding with `777` vanilla IDs
 ///   `44..=48` or referencing unregistered entries)
 /// - `< 0` -> `None`
+#[allow(dead_code)]
 pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
     if !(0..=VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID).contains(&be_type_767) {
         return None;
@@ -81,20 +84,34 @@ pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
 /// Translate `BLOCK_ENTITY_DATA` (`0x07` in `767` -> `6` in `777`).
 ///
 /// Reads `(pos: i64, be_type: VarInt, nbt)`. Returns `Ok(None)` when the block entity type was
-/// removed in `777` (currently `minecraft:bed`, ID `24`) or is an unmapped modded type (`>= 44`).
-/// Empty (`NbtValue::End`) or non-compound roots are upgraded to an empty `NbtValue::Compound`
-/// because `777` uses `TrustedCompound`.
-pub fn translate_block_entity_data_767_to_777(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
+/// removed in `777` (currently `minecraft:bed`, ID `24`) or is an unmapped modded type (`>= 44`),
+/// logging a deduplicated warning. Empty (`NbtValue::End`) or non-compound roots are upgraded to
+/// an empty `NbtValue::Compound` because `777` uses `TrustedCompound`.
+pub fn translate_block_entity_data_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
     let pos = r.i64()?;
     let be_type_767 = r.varint()?;
     let nbt = read_nbt_value(&mut r)?;
 
-    let Some(be_type_777) = translate_block_entity_type_767_to_777(be_type_767) else {
+    let Some(be_type_777) = remap.remap_block_entity_type(be_type_767) else {
+        let name = remap
+            .block_entity_type_name(be_type_767)
+            .unwrap_or_else(|| format!("unknown:block_entity_{be_type_767}"));
+        diag::warn_once(
+            "dropped_block_entity",
+            &name,
+            &format!("dropping BLOCK_ENTITY_DATA for unmapped/removed block entity '{name}' (wire id {be_type_767})"),
+        );
         return Ok(None);
     };
 
-    let translated_nbt = translate_block_entity_nbt(be_type_767, nbt);
+    let canonical_767 = remap
+        .canonical_vanilla_block_entity_767(be_type_767)
+        .unwrap_or(be_type_767);
+    let translated_nbt = translate_block_entity_nbt(canonical_767, nbt);
     let mut w = Writer::with_capacity(payload.len() + 16);
     w.i64(pos);
     w.varint(be_type_777);
@@ -1284,11 +1301,12 @@ mod tests {
 
     #[test]
     fn block_entity_data_packet_translates_drops_bed_and_replaces_end_root() {
+        let remap = RemapTable::new();
         let pos: i64 = 0x0123_4567_89AB_CDEF;
 
         // Piston (10 -> 11) with End root upgraded to empty Compound (TrustedCompound requirement).
         let raw_piston = build_be_packet(pos, 10, &NbtValue::End);
-        let out_piston = translate_block_entity_data_767_to_777(&raw_piston)
+        let out_piston = translate_block_entity_data_767_to_777(&raw_piston, &remap)
             .expect("decode")
             .expect("kept");
         let mut r = Reader::new(&out_piston);
@@ -1300,7 +1318,7 @@ mod tests {
         // Bed (24) is dropped.
         let raw_bed = build_be_packet(pos, be_767::BED, &NbtValue::Compound(BTreeMap::new()));
         assert_eq!(
-            translate_block_entity_data_767_to_777(&raw_bed).expect("decode"),
+            translate_block_entity_data_767_to_777(&raw_bed, &remap).expect("decode"),
             None
         );
 
@@ -1310,7 +1328,7 @@ mod tests {
             be_767::BRUSHABLE_BLOCK,
             &compound([("item", compound([("id", s("minecraft:chain"))]))]),
         );
-        let out_brush = translate_block_entity_data_767_to_777(&raw_brush)
+        let out_brush = translate_block_entity_data_767_to_777(&raw_brush, &remap)
             .expect("decode")
             .expect("kept");
         let mut r = Reader::new(&out_brush);
@@ -1326,12 +1344,37 @@ mod tests {
             let raw_mod =
                 build_be_packet(pos, modded_id, &compound([("custom", NbtValue::Int(7))]));
             assert_eq!(
-                translate_block_entity_data_767_to_777(&raw_mod).expect("decode"),
+                translate_block_entity_data_767_to_777(&raw_mod, &remap).expect("decode"),
                 None
             );
         }
 
         // Truncated packet returns Err.
-        assert!(translate_block_entity_data_767_to_777(&[1, 2, 3]).is_err());
+        assert!(translate_block_entity_data_767_to_777(&[1, 2, 3], &remap).is_err());
+    }
+
+    #[test]
+    fn block_entity_data_remaps_shifted_id_and_counts_drops() {
+        let mut remap = RemapTable::new();
+        remap.record_block_entity_type(95, "minecraft:piston".into());
+        let pos: i64 = 0x1122;
+        let raw_piston = build_be_packet(pos, 95, &NbtValue::Compound(BTreeMap::new()));
+        let out = translate_block_entity_data_767_to_777(&raw_piston, &remap)
+            .unwrap()
+            .expect("shifted piston should map");
+        let mut r = Reader::new(&out);
+        assert_eq!(r.i64().unwrap(), pos);
+        assert_eq!(r.varint().unwrap(), 11);
+
+        crate::diag::reset_key("dropped_block_entity", "unknown:block_entity_999");
+        let raw_unknown = build_be_packet(pos, 999, &NbtValue::Compound(BTreeMap::new()));
+        assert_eq!(
+            translate_block_entity_data_767_to_777(&raw_unknown, &remap).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::diag::count("dropped_block_entity", "unknown:block_entity_999"),
+            1
+        );
     }
 }

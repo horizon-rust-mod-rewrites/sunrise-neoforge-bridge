@@ -31,14 +31,12 @@
 
 use std::collections::HashSet;
 
-use crate::api::BridgeRegistry;
-use crate::remap::RemapTable;
-use crate::translate::text;
+use crate::api::{BridgeRegistry, EquippableSlot};
+use crate::diag;
+use crate::remap::{ItemRemapOutcome, RemapTable};
+use crate::translate::{item_hash, text};
 use crate::vanilla_registries::{
-    map_vanilla_attribute_767_to_777, map_vanilla_block_767_to_777, map_vanilla_item_777_to_767,
-    map_vanilla_mob_effect_767_to_777, map_vanilla_potion_767_to_777, map_vanilla_sound_767_to_777,
-    vanilla_block_entity_type_name_to_777, vanilla_entity_name_to_777, vanilla_sound_name_767,
-    vanilla_sound_name_to_777,
+    vanilla_block_entity_type_name_to_777, vanilla_entity_name_to_777, vanilla_sound_name_to_777,
 };
 use crate::wire::{read_nbt_raw, read_nbt_value, write_nbt_value, NbtValue, Reader, WireError, WireResult, Writer};
 
@@ -72,6 +70,7 @@ pub mod id_777 {
     pub const USE_REMAINDER: i32 = 25;
     pub const DAMAGE_RESISTANT: i32 = 27;
     pub const TOOL: i32 = 28;
+    pub const EQUIPPABLE: i32 = 32;
     pub const STORED_ENCHANTMENTS: i32 = 45;
     pub const DYED_COLOR: i32 = 47;
     pub const MAP_ID: i32 = 48;
@@ -139,6 +138,8 @@ pub struct TranslatedSlot {
     pub item_777: Option<(i32, i32)>,
     /// `true` if the reader remained aligned at the next slot boundary.
     pub synced: bool,
+    /// Persistent `777` component patch fingerprint for `HashedSlot` disambiguation.
+    pub fingerprint: item_hash::ComponentFingerprint,
 }
 
 /// Parsed `HashedStack` sent by a Sunrise `777` client (e.g. `CONTAINER_CLICK`).
@@ -246,16 +247,14 @@ pub fn translate_slot_767_to_777_with_meta(
             raw_767: start_rest[..consumed].to_vec(),
             item_777: None,
             synced: true,
+            fingerprint: item_hash::ComponentFingerprint::empty(),
         });
     }
     let item_id = r.varint()?;
-    let mapped_item = remap.remap_item(item_id, registry);
-    let (added, removed, synced) = translate_patch_767_to_777(r, remap, registry, 0)?;
+    let outcome = remap.remap_item_detailed(item_id, registry);
+    let (mut added, removed, synced) = translate_patch_767_to_777(r, remap, registry, 0)?;
 
-    w.varint(count);
-    w.varint(mapped_item);
-    write_patch(w, &added, &removed);
-
+    // Capture raw 767 bytes BEFORE synthesizing display/equippable metadata.
     let raw_767 = if synced {
         let consumed = start_rest.len() - r.remaining();
         start_rest[..consumed].to_vec()
@@ -263,10 +262,19 @@ pub fn translate_slot_767_to_777_with_meta(
         vec![0]
     };
 
+    apply_mapped_item_metadata(&outcome, &mut added);
+    // Compute fingerprint AFTER synthesizing metadata so it matches what Sunrise hashes back.
+    let fingerprint = item_hash::fingerprint_777_patch(&added, &removed, remap);
+
+    w.varint(count);
+    w.varint(outcome.item_id_777);
+    write_patch(w, &added, &removed);
+
     Ok(TranslatedSlot {
         raw_767,
-        item_777: Some((mapped_item, count)),
+        item_777: Some((outcome.item_id_777, count)),
         synced,
+        fingerprint,
     })
 }
 
@@ -300,10 +308,11 @@ fn translate_slot_to_template_inner(
         ));
     }
     let item_id = r.varint()?;
-    let mapped_item = remap.remap_item(item_id, registry);
-    let (added, removed, synced) = translate_patch_767_to_777(r, remap, registry, depth)?;
+    let outcome = remap.remap_item_detailed(item_id, registry);
+    let (mut added, removed, synced) = translate_patch_767_to_777(r, remap, registry, depth)?;
+    apply_mapped_item_metadata(&outcome, &mut added);
 
-    w.varint(mapped_item);
+    w.varint(outcome.item_id_777);
     w.varint(count);
     write_patch(w, &added, &removed);
     Ok(synced)
@@ -353,7 +362,7 @@ pub fn read_hashed_slot_777(r: &mut Reader<'_>) -> WireResult<Option<HashedSlot7
 pub fn translate_delimited_slot_777_to_767(
     r: &mut Reader<'_>,
     w: &mut Writer,
-    _remap: &RemapTable,
+    remap: &RemapTable,
     _registry: &BridgeRegistry,
 ) -> WireResult<()> {
     let count = r.varint()?;
@@ -386,7 +395,7 @@ pub fn translate_delimited_slot_777_to_767(
         let _ = r.varint()?;
     }
 
-    let Some(item_767) = map_vanilla_item_777_to_767(item_id_777) else {
+    let Some(item_767) = remap.remap_item_777_to_767(item_id_777) else {
         w.varint(0);
         return Ok(());
     };
@@ -511,6 +520,174 @@ fn eat_sound_holder_777() -> i32 {
     vanilla_sound_name_to_777("minecraft:entity.generic.eat").unwrap_or(702) + 1
 }
 
+fn equippable_slot_wire_id(slot: EquippableSlot) -> i32 {
+    match slot {
+        EquippableSlot::MainHand => 0,
+        EquippableSlot::Feet => 1,
+        EquippableSlot::Legs => 2,
+        EquippableSlot::Chest => 3,
+        EquippableSlot::Head => 4,
+        EquippableSlot::OffHand => 5,
+        EquippableSlot::Body => 6,
+        EquippableSlot::Saddle => 7,
+    }
+}
+
+fn humanize_resource_id(res_id: &str) -> String {
+    let path = res_id.split_once(':').map_or(res_id, |(_, p)| p);
+    let path = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
+    path.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn encode_lore_list(lines: &[NbtValue]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint(lines.len() as i32);
+    for line in lines {
+        write_nbt_value(&mut w, line);
+    }
+    w.data
+}
+
+fn decode_lore_list(bytes: &[u8]) -> Option<Vec<NbtValue>> {
+    let mut r = Reader::new(bytes);
+    let n = r.count(256).ok()?;
+    let mut out = Vec::with_capacity(n.min(32));
+    for _ in 0..n {
+        out.push(read_nbt_value(&mut r).ok()?);
+    }
+    (r.remaining() == 0).then_some(out)
+}
+
+fn apply_mapped_item_metadata(outcome: &ItemRemapOutcome, added: &mut Vec<(i32, Vec<u8>)>) {
+    let Some(mapped) = outcome.mapped_item.as_ref() else {
+        return;
+    };
+
+    if !added
+        .iter()
+        .any(|(k, _)| *k == id_777::CUSTOM_NAME || *k == id_777::ITEM_NAME)
+    {
+        let name = mapped
+            .item_name
+            .clone()
+            .or_else(|| {
+                outcome
+                    .via_fallback
+                    .then(|| outcome.resource_id.as_deref().map(humanize_resource_id))
+                    .flatten()
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(name) = name {
+            let mut nw = Writer::new();
+            write_nbt_value(&mut nw, &NbtValue::String(name));
+            upsert_component(added, id_777::ITEM_NAME, nw.data);
+        }
+    }
+
+    let extra_lore: Vec<String> = if !mapped.lore.is_empty() {
+        mapped.lore.clone()
+    } else if outcome.via_fallback {
+        outcome.resource_id.clone().into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    if !extra_lore.is_empty() {
+        let mut lines = added
+            .iter()
+            .find(|(k, _)| *k == id_777::LORE)
+            .and_then(|(_, data)| decode_lore_list(data))
+            .unwrap_or_default();
+        for line in extra_lore {
+            lines.push(NbtValue::String(line));
+        }
+        upsert_component(added, id_777::LORE, encode_lore_list(&lines));
+    }
+
+    if let Some(slot) = mapped.equippable_slot {
+        if !added.iter().any(|(k, _)| *k == id_777::EQUIPPABLE) {
+            let equip_sound =
+                vanilla_sound_name_to_777("minecraft:item.armor.equip_generic").unwrap_or(70) + 1;
+            let shearing_sound =
+                vanilla_sound_name_to_777("minecraft:item.shears.snip").unwrap_or(1447) + 1;
+            let mut ew = Writer::with_capacity(20);
+            ew.varint(equippable_slot_wire_id(slot));
+            ew.varint(equip_sound);
+            ew.bool(false); // asset_id
+            ew.bool(false); // camera_overlay
+            ew.bool(false); // allowed_entities
+            ew.bool(true); // dispensable
+            ew.bool(true); // swappable
+            ew.bool(true); // damage_on_hurt
+            ew.bool(false); // equip_on_interact
+            ew.bool(false); // can_be_sheared
+            ew.varint(shearing_sound);
+            upsert_component(added, id_777::EQUIPPABLE, ew.data);
+        }
+    }
+}
+
+/// Translate `count` exact `767` data components (e.g. merchant `ItemCost` predicates) using
+/// canonical ID mapping and registered [`crate::api::DataComponentDecoder`] hooks.
+pub fn translate_exact_components_767_to_777(
+    r: &mut Reader<'_>,
+    count: usize,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    let mut added_out: Vec<(i32, Vec<u8>)> = Vec::with_capacity(count.min(32));
+    let mut hide_tooltip = false;
+    let mut hidden_components: Vec<i32> = Vec::new();
+    for _ in 0..count {
+        let wire_comp_id = r.varint()?;
+        if !translate_added_component_767_to_777(
+            wire_comp_id,
+            r,
+            remap,
+            registry,
+            0,
+            &mut added_out,
+            &mut hide_tooltip,
+            &mut hidden_components,
+        )? {
+            return Err(WireError::LimitExceeded(
+                "unknown 767 item cost component",
+            ));
+        }
+    }
+    finalize_tooltip_display(&mut added_out, hide_tooltip, &hidden_components);
+    Ok(added_out)
+}
+
+fn finalize_tooltip_display(
+    added_out: &mut Vec<(i32, Vec<u8>)>,
+    hide_tooltip: bool,
+    hidden_components: &[i32],
+) {
+    if hide_tooltip || !hidden_components.is_empty() {
+        let mut tw = Writer::with_capacity(8 + hidden_components.len() * 2);
+        tw.bool(hide_tooltip);
+        tw.varint(hidden_components.len() as i32);
+        for id in hidden_components {
+            tw.varint(*id);
+        }
+        upsert_component(added_out, id_777::TOOLTIP_DISPLAY, tw.data);
+    }
+}
+
 /// Read a `767` `DataComponentPatch` and return `(added_777, removed_777, synced)`.
 fn translate_patch_767_to_777(
     r: &mut Reader<'_>,
@@ -527,9 +704,9 @@ fn translate_patch_767_to_777(
     let mut synced = true;
 
     for _ in 0..added_count {
-        let comp_id = r.varint()?;
+        let wire_comp_id = r.varint()?;
         if !translate_added_component_767_to_777(
-            comp_id,
+            wire_comp_id,
             r,
             remap,
             registry,
@@ -543,21 +720,16 @@ fn translate_patch_767_to_777(
         }
     }
 
-    if hide_tooltip || !hidden_components.is_empty() {
-        let mut tw = Writer::with_capacity(8 + hidden_components.len() * 2);
-        tw.bool(hide_tooltip);
-        tw.varint(hidden_components.len() as i32);
-        for id in &hidden_components {
-            tw.varint(*id);
-        }
-        upsert_component(&mut added_out, id_777::TOOLTIP_DISPLAY, tw.data);
-    }
+    finalize_tooltip_display(&mut added_out, hide_tooltip, &hidden_components);
 
     let mut removed_out: Vec<i32> = Vec::new();
     if synced {
         for _ in 0..removed_count {
-            let rem_767 = r.varint()?;
-            if let Some(rem_777) = map_component_id_767_to_777(rem_767) {
+            let rem_wire = r.varint()?;
+            if let Some(rem_777) = remap
+                .canonical_vanilla_data_component_767(rem_wire)
+                .and_then(map_component_id_767_to_777)
+            {
                 if !removed_out.contains(&rem_777) {
                     removed_out.push(rem_777);
                 }
@@ -570,7 +742,7 @@ fn translate_patch_767_to_777(
 
 #[allow(clippy::too_many_arguments)]
 fn translate_added_component_767_to_777(
-    comp_id: i32,
+    wire_comp_id: i32,
     r: &mut Reader<'_>,
     remap: &RemapTable,
     registry: &BridgeRegistry,
@@ -579,6 +751,29 @@ fn translate_added_component_767_to_777(
     hide_tooltip: &mut bool,
     hidden_components: &mut Vec<i32>,
 ) -> WireResult<bool> {
+    let Some(comp_id) = remap.canonical_vanilla_data_component_767(wire_comp_id) else {
+        let name = remap
+            .data_component_type_name(wire_comp_id)
+            .unwrap_or_else(|| format!("unknown:component_{wire_comp_id}"));
+        if let Some(decoded) = registry.decode_data_component(&name, r.rest()) {
+            if decoded.consumed <= r.remaining() {
+                let _ = r.bytes(decoded.consumed)?;
+                for (id_777, bytes) in decoded.translated {
+                    upsert_component(added_out, id_777, bytes);
+                }
+                return Ok(true);
+            }
+        }
+        diag::warn_once(
+            "unknown_data_component",
+            &name,
+            &format!(
+                "unknown or undecodable data component '{name}' (wire id {wire_comp_id}); truncating item patch"
+            ),
+        );
+        let _ = r.take_rest();
+        return Ok(false);
+    };
     match comp_id {
         // 0: custom_data (NBT pass-through)
         0 => {
@@ -649,7 +844,7 @@ fn translate_added_component_767_to_777(
             let mut w = Writer::new();
             w.varint(n as i32);
             for _ in 0..n {
-                translate_block_predicate_767_to_777(r, &mut w)?;
+                translate_block_predicate_767_to_777(r, &mut w, remap, registry)?;
             }
             let show = r.bool()?;
             let target = if comp_id == 10 {
@@ -672,7 +867,7 @@ fn translate_added_component_767_to_777(
                 let amount = r.f64()?;
                 let op = r.varint()?;
                 let slot = r.varint()?;
-                if let Some(attr_777) = map_vanilla_attribute_767_to_777(attr_767) {
+                if let Some(attr_777) = remap.remap_attribute(attr_767) {
                     kept.push((attr_777, id, amount, op, slot));
                 }
             }
@@ -763,7 +958,7 @@ fn translate_added_component_767_to_777(
             let eff_count = r.count(r.remaining())?;
             let mut consume_effects: Vec<(Vec<u8>, f32)> = Vec::with_capacity(eff_count.min(16));
             for _ in 0..eff_count {
-                let eff = read_mob_effect_767(r, depth + 1)?;
+                let eff = read_mob_effect_767(r, remap, depth + 1)?;
                 let probability = r.f32()?;
                 if let Some(eff_bytes) = eff {
                     consume_effects.push((eff_bytes, probability));
@@ -801,7 +996,7 @@ fn translate_added_component_767_to_777(
             let mut w = Writer::new();
             w.varint(rule_count as i32);
             for _ in 0..rule_count {
-                translate_block_holder_set_767_to_777(r, &mut w)?;
+                translate_block_holder_set_767_to_777(r, &mut w, remap, registry)?;
                 let has_speed = r.bool()?;
                 w.bool(has_speed);
                 if has_speed {
@@ -865,7 +1060,7 @@ fn translate_added_component_767_to_777(
         31 => {
             let has_potion = r.bool()?;
             let mapped_potion = if has_potion {
-                map_vanilla_potion_767_to_777(r.varint()?)
+                remap.remap_potion(r.varint()?)
             } else {
                 None
             };
@@ -874,7 +1069,7 @@ fn translate_added_component_767_to_777(
             let eff_count = r.count(r.remaining())?;
             let mut kept_effects: Vec<Vec<u8>> = Vec::with_capacity(eff_count.min(16));
             for _ in 0..eff_count {
-                if let Some(eff_bytes) = read_mob_effect_767(r, depth + 1)? {
+                if let Some(eff_bytes) = read_mob_effect_767(r, remap, depth + 1)? {
                     kept_effects.push(eff_bytes);
                 }
             }
@@ -901,7 +1096,7 @@ fn translate_added_component_767_to_777(
             for _ in 0..n {
                 let eff_767 = r.varint()?;
                 let duration = r.varint()?;
-                if let Some(eff_777) = map_vanilla_mob_effect_767_to_777(eff_767) {
+                if let Some(eff_777) = remap.remap_mob_effect(eff_767) {
                     kept.push((eff_777, duration));
                 }
             }
@@ -983,7 +1178,7 @@ fn translate_added_component_767_to_777(
             match r.varint()? {
                 0 => {
                     w.varint(0);
-                    translate_sound_holder_767_to_777(r, &mut w)?;
+                    translate_sound_holder_767_to_777(r, &mut w, remap)?;
                     w.f32(r.f32()?); // use_duration
                     w.f32(r.f32()?); // range
                     w.varint(0); // durability_damage (added in 26.x)
@@ -1003,7 +1198,7 @@ fn translate_added_component_767_to_777(
                 match r.varint()? {
                     0 => {
                         w.varint(0);
-                        translate_sound_holder_767_to_777(r, &mut w)?;
+                        translate_sound_holder_767_to_777(r, &mut w, remap)?;
                         text::translate_text_component_767_to_777(r, &mut w)?;
                         w.f32(r.f32()?); // length_in_seconds
                         w.varint(r.varint()?); // comparator_output
@@ -1151,11 +1346,12 @@ fn translate_added_component_767_to_777(
                     break;
                 }
                 let item_id = r.varint()?;
-                let mapped_item = remap.remap_item(item_id, registry);
-                let (added, removed, inner_ok) =
+                let outcome = remap.remap_item_detailed(item_id, registry);
+                let (mut added, removed, inner_ok) =
                     translate_patch_767_to_777(r, remap, registry, depth + 1)?;
+                apply_mapped_item_metadata(&outcome, &mut added);
                 let mut sw = Writer::new();
-                sw.varint(mapped_item);
+                sw.varint(outcome.item_id_777);
                 sw.varint(count);
                 write_patch(&mut sw, &added, &removed);
                 slots.push(Some(sw.data));
@@ -1213,8 +1409,17 @@ fn translate_added_component_767_to_777(
             }
             upsert_component(added_out, id_777::BEES, w.data);
         }
-        // Unknown / modded component ID (>= 57 or negative): drain rest gracefully.
         _ => {
+            let name = remap
+                .data_component_type_name(wire_comp_id)
+                .unwrap_or_else(|| format!("unknown:component_{wire_comp_id}"));
+            diag::warn_once(
+                "unknown_data_component",
+                &name,
+                &format!(
+                    "unhandled canonical data component '{name}' (wire id {wire_comp_id}); truncating item patch"
+                ),
+            );
             let _ = r.take_rest();
             return Ok(false);
         }
@@ -1222,7 +1427,12 @@ fn translate_added_component_767_to_777(
     Ok(true)
 }
 
-fn translate_block_holder_set_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+fn translate_block_holder_set_767_to_777(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
     let tag_or_len = r.varint()?;
     if tag_or_len < 0 {
         return Err(WireError::LimitExceeded("negative holder set size"));
@@ -1240,7 +1450,7 @@ fn translate_block_holder_set_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> 
     for _ in 0..count {
         let block_767 = r.varint()?;
         if block_767 >= 0 {
-            if let Some(block_777) = map_vanilla_block_767_to_777(block_767 as u32) {
+            if let Some(block_777) = remap.remap_block_registry_opt(block_767 as u32, registry) {
                 kept.push(block_777 as i32);
             }
         }
@@ -1252,11 +1462,16 @@ fn translate_block_holder_set_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> 
     Ok(())
 }
 
-fn translate_block_predicate_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+fn translate_block_predicate_767_to_777(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
     let has_blocks = r.bool()?;
     w.bool(has_blocks);
     if has_blocks {
-        translate_block_holder_set_767_to_777(r, w)?;
+        translate_block_holder_set_767_to_777(r, w, remap, registry)?;
     }
     let has_props = r.bool()?;
     w.bool(has_props);
@@ -1294,11 +1509,15 @@ fn translate_block_predicate_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> W
     Ok(())
 }
 
-fn read_mob_effect_767(r: &mut Reader<'_>, depth: usize) -> WireResult<Option<Vec<u8>>> {
+fn read_mob_effect_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    depth: usize,
+) -> WireResult<Option<Vec<u8>>> {
     let effect_767 = r.varint()?;
     let mut details = Writer::new();
     read_effect_details(r, &mut details, depth)?;
-    let Some(effect_777) = map_vanilla_mob_effect_767_to_777(effect_767) else {
+    let Some(effect_777) = remap.remap_mob_effect(effect_767) else {
         return Ok(None);
     };
     let mut w = Writer::with_capacity(details.data.len() + 5);
@@ -1324,7 +1543,11 @@ fn read_effect_details(r: &mut Reader<'_>, w: &mut Writer, depth: usize) -> Wire
     Ok(())
 }
 
-fn translate_sound_holder_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+fn translate_sound_holder_767_to_777(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+) -> WireResult<()> {
     match r.varint()? {
         0 => {
             w.varint(0);
@@ -1337,11 +1560,11 @@ fn translate_sound_holder_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> Wire
         }
         id if id > 0 => {
             let sound_767 = id - 1;
-            if let Some(sound_777) = map_vanilla_sound_767_to_777(sound_767) {
+            if let Some(sound_777) = remap.remap_sound(sound_767) {
                 w.varint(sound_777 + 1);
-            } else if let Some(name) = vanilla_sound_name_767(sound_767) {
+            } else if let Some(name) = remap.sound_resource_name(sound_767) {
                 w.varint(0);
-                w.string(name);
+                w.string(&name);
                 w.bool(false);
             } else {
                 w.varint(eat_sound_holder_777());
@@ -1450,6 +1673,10 @@ fn copy_firework_explosion(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vanilla_registries::{
+        map_vanilla_attribute_767_to_777, map_vanilla_block_767_to_777,
+        map_vanilla_mob_effect_767_to_777, map_vanilla_potion_767_to_777,
+    };
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -2131,5 +2358,335 @@ mod tests {
         let (added, removed) = read_patch_777(&mut or);
         assert_eq!(removed.len(), 0);
         assert_eq!(added, vec![(id_777::DAMAGE, vec![7])]);
+    }
+
+    #[test]
+    fn remaps_shifted_data_components_invokes_decoder_and_handles_item_cost() {
+        let mut remap = RemapTable::new();
+        // Shift vanilla minecraft:damage from canonical id 3 -> wire id 80.
+        remap.record_data_component_type(80, "minecraft:damage".into());
+        // Register modded component at wire id 95.
+        remap.record_data_component_type(95, "modx:charge".into());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_data_component_decoder(
+            "modx".to_owned(),
+            Arc::new(|name, rest| {
+                if name == "modx:charge" && rest.len() >= 2 {
+                    Some(crate::api::DecodedComponent::translate(
+                        2,
+                        id_777::CUSTOM_MODEL_DATA,
+                        vec![0, 0, 0, 0],
+                    ))
+                } else {
+                    None
+                }
+            }),
+        );
+
+        let mut slot = make_slot_bytes(42, &[(80, &[12]), (95, &[0x11, 0x22])], &[]);
+        slot.extend_from_slice(&[1, 10, 0, 0]);
+        let mut r = Reader::new(&slot);
+        let mut out = Writer::new();
+        let meta = translate_slot_767_to_777_with_meta(&mut r, &mut out, &remap, &reg).unwrap();
+        assert!(meta.synced);
+        let mut or = Reader::new(&out.data);
+        assert_eq!(or.varint().unwrap(), 1);
+        assert_eq!(or.varint().unwrap(), 69);
+        assert_eq!(or.varint().unwrap(), 2); // added count
+        assert_eq!(or.varint().unwrap(), 0); // removed count
+        assert_eq!(or.varint().unwrap(), id_777::DAMAGE);
+        assert_eq!(or.varint().unwrap(), 12);
+        assert_eq!(or.varint().unwrap(), id_777::CUSTOM_MODEL_DATA);
+        assert_eq!(or.bytes(4).unwrap(), &[0, 0, 0, 0]);
+        assert_eq!(or.remaining(), 0);
+
+        // Merchant ItemCost exact components path uses canonical mapping + decoder too.
+        let mut cost = Writer::new();
+        cost.varint(80);
+        cost.varint(7);
+        cost.varint(95);
+        cost.bytes(&[0x33, 0x44]);
+        let mut cr = Reader::new(&cost.data);
+        let exact = translate_exact_components_767_to_777(&mut cr, 2, &remap, &reg).unwrap();
+        assert_eq!(cr.remaining(), 0);
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0], (id_777::DAMAGE, vec![7]));
+        assert_eq!(exact[1], (id_777::CUSTOM_MODEL_DATA, vec![0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn mapped_item_metadata_handles_fallback_namespace_and_equippable_slots() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2_000, "mymod:fancy_blade".into());
+        remap.record_item(2_001, "ext:royal_crown".into());
+        remap.record_item(2_002, "ext:offhand_orb".into());
+        remap.record_item(2_003, "ns:plain_item".into());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_item_mapper("ns".to_owned(), Arc::new(|_| Some(888)));
+        reg.register_fallback_item_mapper(Arc::new(|_| Some(555)));
+        reg.register_extended_item_mapper(
+            "ext".to_owned(),
+            Arc::new(|id| match id {
+                "ext:royal_crown" => Some(
+                    crate::api::MappedItem::new(777)
+                        .with_item_name("Royal Crown")
+                        .with_lore_line("Worn by kings")
+                        .with_equippable_slot(crate::api::EquippableSlot::Head),
+                ),
+                "ext:offhand_orb" => Some(
+                    crate::api::MappedItem::new(778)
+                        .with_equippable_slot(crate::api::EquippableSlot::OffHand),
+                ),
+                _ => None,
+            }),
+        );
+
+        // 1. Fallback mapper synthesizes ITEM_NAME and appends resource_id lore while preserving existing lore & raw_767.
+        let mut lore_767 = Writer::new();
+        lore_767.varint(1);
+        write_nbt_value(&mut lore_767, &NbtValue::String("Server line".to_owned()));
+        let fb_raw = make_slot_bytes(2_000, &[(7, &lore_767.data)], &[]);
+        let mut fr = Reader::new(&fb_raw);
+        let mut fout = Writer::new();
+        let fb_meta = translate_slot_767_to_777_with_meta(&mut fr, &mut fout, &remap, &reg).unwrap();
+        assert!(fb_meta.synced);
+        assert_eq!(fb_meta.raw_767, fb_raw);
+        let mut f_or = Reader::new(&fout.data);
+        assert_eq!(f_or.varint().unwrap(), 1);
+        assert_eq!(f_or.varint().unwrap(), 555);
+        assert_eq!(f_or.varint().unwrap(), 2); // LORE + ITEM_NAME
+        assert_eq!(f_or.varint().unwrap(), 0);
+        // LORE (existing line + appended resource_id)
+        assert_eq!(f_or.varint().unwrap(), id_777::LORE);
+        assert_eq!(f_or.varint().unwrap(), 2);
+        assert_eq!(
+            read_nbt_value(&mut f_or).unwrap(),
+            NbtValue::String("Server line".to_owned())
+        );
+        assert_eq!(
+            read_nbt_value(&mut f_or).unwrap(),
+            NbtValue::String("mymod:fancy_blade".to_owned())
+        );
+        // ITEM_NAME synthesized from resource_id
+        assert_eq!(f_or.varint().unwrap(), id_777::ITEM_NAME);
+        assert_eq!(
+            read_nbt_value(&mut f_or).unwrap(),
+            NbtValue::String("Fancy Blade".to_owned())
+        );
+        assert_eq!(f_or.remaining(), 0);
+
+        // 2. Fallback mapper does NOT overwrite existing CUSTOM_NAME.
+        let mut cname = Writer::new();
+        write_nbt_value(&mut cname, &NbtValue::String("Custom".to_owned()));
+        let fb_named = make_slot_bytes(2_000, &[(5, &cname.data)], &[]);
+        let mut fnr = Reader::new(&fb_named);
+        let mut fnout = Writer::new();
+        let _ = translate_slot_767_to_777_with_meta(&mut fnr, &mut fnout, &remap, &reg).unwrap();
+        let mut fnor = Reader::new(&fnout.data);
+        let _ = (fnor.varint().unwrap(), fnor.varint().unwrap());
+        assert_eq!(fnor.varint().unwrap(), 2); // CUSTOM_NAME + LORE (no ITEM_NAME!)
+        assert_eq!(fnor.varint().unwrap(), 0);
+        assert_eq!(fnor.varint().unwrap(), id_777::CUSTOM_NAME);
+        assert_eq!(
+            read_nbt_value(&mut fnor).unwrap(),
+            NbtValue::String("Custom".to_owned())
+        );
+        assert_eq!(fnor.varint().unwrap(), id_777::LORE);
+        assert_eq!(fnor.varint().unwrap(), 1);
+        assert_eq!(
+            read_nbt_value(&mut fnor).unwrap(),
+            NbtValue::String("mymod:fancy_blade".to_owned())
+        );
+        assert_eq!(fnor.remaining(), 0);
+
+        // 3. Namespace-specific legacy ItemMapper does NOT auto-synthesize ITEM_NAME or LORE.
+        let ns_raw = make_slot_bytes(2_003, &[], &[]);
+        let mut nsr = Reader::new(&ns_raw);
+        let mut nsout = Writer::new();
+        let _ = translate_slot_767_to_777_with_meta(&mut nsr, &mut nsout, &remap, &reg).unwrap();
+        let mut nsor = Reader::new(&nsout.data);
+        assert_eq!(nsor.varint().unwrap(), 1);
+        assert_eq!(nsor.varint().unwrap(), 888);
+        assert_eq!(nsor.varint().unwrap(), 0);
+        assert_eq!(nsor.varint().unwrap(), 0);
+        assert_eq!(nsor.remaining(), 0);
+
+        // 4. ExtendedItemMapper synthesizes EQUIPPABLE with exact wire ordinal (Head=4, OffHand=5).
+        let ext_crown = make_slot_bytes(2_001, &[], &[]);
+        let mut ecr = Reader::new(&ext_crown);
+        let mut ecout = Writer::new();
+        let _ = translate_slot_767_to_777_with_meta(&mut ecr, &mut ecout, &remap, &reg).unwrap();
+        let mut ecor = Reader::new(&ecout.data);
+        assert_eq!(ecor.varint().unwrap(), 1);
+        assert_eq!(ecor.varint().unwrap(), 777);
+        assert_eq!(ecor.varint().unwrap(), 3); // ITEM_NAME + LORE + EQUIPPABLE
+        assert_eq!(ecor.varint().unwrap(), 0);
+        let mut found_head = false;
+        assert_eq!(ecor.varint().unwrap(), id_777::ITEM_NAME);
+        assert_eq!(
+            read_nbt_value(&mut ecor).unwrap(),
+            NbtValue::String("Royal Crown".to_owned())
+        );
+        assert_eq!(ecor.varint().unwrap(), id_777::LORE);
+        assert_eq!(ecor.varint().unwrap(), 1);
+        assert_eq!(
+            read_nbt_value(&mut ecor).unwrap(),
+            NbtValue::String("Worn by kings".to_owned())
+        );
+        if ecor.varint().unwrap() == id_777::EQUIPPABLE && ecor.varint().unwrap() == 4 {
+            found_head = true;
+        }
+        assert!(found_head);
+
+        let ext_orb = make_slot_bytes(2_002, &[], &[]);
+        let mut eor_in = Reader::new(&ext_orb);
+        let mut eoout = Writer::new();
+        let _ = translate_slot_767_to_777_with_meta(&mut eor_in, &mut eoout, &remap, &reg).unwrap();
+        let mut eoor = Reader::new(&eoout.data);
+        assert_eq!(eoor.varint().unwrap(), 1);
+        assert_eq!(eoor.varint().unwrap(), 778);
+        assert_eq!(eoor.varint().unwrap(), 1); // EQUIPPABLE only (namespace mapper, no auto name/lore)
+        assert_eq!(eoor.varint().unwrap(), 0);
+        assert_eq!(eoor.varint().unwrap(), id_777::EQUIPPABLE);
+        assert_eq!(eoor.varint().unwrap(), 5); // OffHand
+    }
+
+    #[test]
+    fn item_components_consult_remap_table_for_shifted_registries() {
+        let mut remap = RemapTable::new();
+        remap.record_attribute(70, "minecraft:generic.max_health".into());
+        remap.record_potion(71, "minecraft:healing".into());
+        remap.record_mob_effect(72, "minecraft:speed".into());
+        remap.record_sound(73, "minecraft:entity.experience_orb.pickup".into());
+        remap.record_block_registry(74, "minecraft:stone".into());
+        let reg = BridgeRegistry::new();
+
+        // attribute_modifiers (12)
+        let mut am = Writer::new();
+        am.varint(1);
+        am.varint(70);
+        am.string("minecraft:bonus");
+        am.f64(2.0);
+        am.varint(0);
+        am.varint(0);
+        am.bool(true);
+        // potion_contents (31)
+        let mut pc = Writer::new();
+        pc.bool(true);
+        pc.varint(71);
+        pc.bool(false);
+        pc.varint(1);
+        pc.varint(72);
+        pc.varint(0);
+        pc.varint(20);
+        pc.bool(false); // ambient
+        pc.bool(true); // show_particles
+        pc.bool(false); // show_icon
+        pc.bool(false); // hidden_effect absent
+        // tool (22) block holder set with shifted block 74
+        let mut tool = Writer::new();
+        tool.varint(1);
+        tool.varint(2); // 1 inline holder id + 1
+        tool.varint(74);
+        tool.bool(false);
+        tool.bool(false);
+        tool.f32(1.0);
+        tool.varint(1);
+        // instrument (40) inline with shifted sound holder 73+1 and trailing description NBT
+        let mut inst_ref = Writer::new();
+        inst_ref.varint(0);
+        inst_ref.varint(74); // holder_id 73 + 1
+        inst_ref.f32(1.0);
+        inst_ref.f32(256.0);
+        write_nbt_value(&mut inst_ref, &NbtValue::String("Horn".to_owned()));
+
+        let slot = make_slot_bytes(
+            10,
+            &[
+                (12, &am.data),
+                (31, &pc.data),
+                (22, &tool.data),
+                (40, &inst_ref.data),
+            ],
+            &[],
+        );
+        let mut r = Reader::new(&slot);
+        let mut out = Writer::new();
+        let meta = translate_slot_767_to_777_with_meta(&mut r, &mut out, &remap, &reg).unwrap();
+        assert!(meta.synced);
+        let mut or = Reader::new(&out.data);
+        let _ = (or.varint().unwrap(), or.varint().unwrap());
+        assert_eq!(or.varint().unwrap(), 4);
+        assert_eq!(or.varint().unwrap(), 0);
+
+        // 1. attribute_modifiers
+        assert_eq!(or.varint().unwrap(), id_777::ATTRIBUTE_MODIFIERS);
+        assert_eq!(or.varint().unwrap(), 1);
+        assert_eq!(
+            or.varint().unwrap(),
+            crate::vanilla_registries::vanilla_attribute_name_to_777("minecraft:max_health").unwrap()
+        );
+        assert_eq!(or.string(64).unwrap(), "minecraft:bonus");
+        assert_eq!(or.f64().unwrap(), 2.0);
+        assert_eq!(or.varint().unwrap(), 0);
+        assert_eq!(or.varint().unwrap(), 0);
+        assert_eq!(or.varint().unwrap(), 0); // display mode (default)
+
+        // 2. potion_contents
+        assert_eq!(or.varint().unwrap(), id_777::POTION_CONTENTS);
+        assert!(or.bool().unwrap());
+        assert_eq!(
+            or.varint().unwrap(),
+            crate::vanilla_registries::vanilla_potion_name_to_777("minecraft:healing").unwrap()
+        );
+        assert!(!or.bool().unwrap());
+        assert_eq!(or.varint().unwrap(), 1);
+        assert_eq!(
+            or.varint().unwrap(),
+            crate::vanilla_registries::vanilla_mob_effect_name_to_777("minecraft:speed").unwrap()
+        );
+        assert_eq!(or.varint().unwrap(), 0);
+        assert_eq!(or.varint().unwrap(), 20);
+        assert!(!or.bool().unwrap()); // ambient
+        assert!(or.bool().unwrap()); // show_particles
+        assert!(!or.bool().unwrap()); // show_icon
+        assert!(!or.bool().unwrap()); // hidden_effect absent
+        assert!(!or.bool().unwrap()); // custom_name absent
+
+        // 3. tool
+        assert_eq!(or.varint().unwrap(), id_777::TOOL);
+        assert_eq!(or.varint().unwrap(), 1);
+        assert_eq!(or.varint().unwrap(), 2);
+        assert_eq!(
+            or.varint().unwrap(),
+            crate::vanilla_registries::vanilla_block_name_to_777("minecraft:stone").unwrap() as i32
+        );
+        assert!(!or.bool().unwrap());
+        assert!(!or.bool().unwrap());
+        assert_eq!(or.f32().unwrap(), 1.0);
+        assert_eq!(or.varint().unwrap(), 1);
+        assert!(or.bool().unwrap()); // can_destroy_blocks_in_creative
+
+        // 4. instrument
+        assert_eq!(or.varint().unwrap(), id_777::INSTRUMENT);
+        assert_eq!(or.varint().unwrap(), 0);
+        assert_eq!(
+            or.varint().unwrap(),
+            crate::vanilla_registries::vanilla_sound_name_to_777(
+                "minecraft:entity.experience_orb.pickup"
+            )
+            .unwrap()
+                + 1
+        );
+        assert_eq!(or.f32().unwrap(), 1.0);
+        assert_eq!(or.f32().unwrap(), 256.0);
+        assert_eq!(or.varint().unwrap(), 0); // durability_damage
+        assert_eq!(
+            read_nbt_value(&mut or).unwrap(),
+            NbtValue::String("Horn".to_owned())
+        );
+        assert_eq!(or.remaining(), 0);
     }
 }

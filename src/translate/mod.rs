@@ -10,6 +10,7 @@ pub mod gameplay;
 pub mod handshake;
 pub mod hud;
 pub mod item;
+pub mod item_hash;
 pub mod login;
 pub mod particle;
 pub mod play;
@@ -100,6 +101,14 @@ pub struct DimensionInfo {
     pub sea_level: i32,
 }
 
+/// Session lifecycle callback queued by translation to execute after releasing
+/// both the translator mutex and the global [`BridgeRegistry`] read lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    Respawn,
+    StartConfiguration,
+}
+
 /// Actions emitted by the translator for a single inbound packet.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TranslationActions {
@@ -121,6 +130,8 @@ pub struct TranslationActions {
     pub biome_global_bits: Option<u8>,
     /// Optional parsed `minecraft:dimension_type` entries captured from `RegistryData`.
     pub dimension_types: Option<Vec<(String, DimensionInfo)>>,
+    /// Lifecycle callbacks to invoke after releasing translator and registry locks.
+    pub lifecycle_events: Vec<LifecycleEvent>,
 }
 
 impl TranslationActions {
@@ -145,6 +156,9 @@ pub struct ConnectionTranslator {
     pub session: SessionInfo,
     pub negotiator: NeoForgeNegotiator,
     pub remap: RemapTable,
+    /// Snapshot of the Play-era `RemapTable` retained while S2C has already entered
+    /// Configuration on `START_CONFIGURATION` and C2S is still draining in-flight Play packets.
+    pub c2s_play_remap: Option<RemapTable>,
     /// Local state for mirroring Sunrise's `sunrise:payloads` Configuration negotiation.
     pub sunrise_payloads: configuration::SunrisePayloadState,
     /// Dimension type registry entries `(id, info)` indexed by 767 dimension type ordinal.
@@ -171,6 +185,12 @@ pub struct ConnectionTranslator {
     pub containers: containers::ContainerShadowCache,
     /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
     pub entities: std::collections::HashMap<i32, i32>,
+    /// Tracked entity IDs spawned via placeholder/modded entity remapping (metadata sanitized).
+    pub placeholder_entities: std::collections::HashSet<i32>,
+    /// Negotiated `sunrise:menu_extra` revision (`0` if unnegotiated or unsupported).
+    pub menu_extra_revision: u8,
+    /// Recently observed block positions -> `767` block state IDs for `PICK_ITEM_FROM_BLOCK`.
+    pub recent_blocks: std::collections::HashMap<i64, u32>,
     /// Running chat global index counter incremented for each `PLAYER_CHAT` S->C packet.
     pub chat_global_index: i32,
 }
@@ -193,6 +213,7 @@ impl ConnectionTranslator {
             session: SessionInfo::new(server_addr, String::new(), [0u8; 16]),
             negotiator: NeoForgeNegotiator::with_extra_channels(extra_channels),
             remap: RemapTable::new(),
+            c2s_play_remap: None,
             sunrise_payloads: configuration::SunrisePayloadState::Idle,
             dimension_types: Vec::new(),
             current_dimension: "minecraft:overworld".to_owned(),
@@ -206,6 +227,9 @@ impl ConnectionTranslator {
             recipe_book: gameplay::RecipeBookTracker::new(),
             containers: containers::ContainerShadowCache::new(),
             entities: std::collections::HashMap::new(),
+            placeholder_entities: std::collections::HashSet::new(),
+            menu_extra_revision: 0,
+            recent_blocks: std::collections::HashMap::new(),
             chat_global_index: 0,
         }
     }
@@ -217,9 +241,19 @@ impl ConnectionTranslator {
         self.s2c_state = state;
     }
 
+    /// Active remap table for C2S Play packets. While S2C has already entered
+    /// Configuration on `START_CONFIGURATION` and C2S is still draining in-flight
+    /// Play packets before `CONFIGURATION_ACKNOWLEDGED`, returns the retired Play
+    /// `RemapTable` snapshot so incoming Configuration registry sync cannot clobber it.
+    pub fn c2s_remap(&self) -> &RemapTable {
+        self.c2s_play_remap.as_ref().unwrap_or(&self.remap)
+    }
+
     /// Clear per-dimension entity and riding/shift tracking state (e.g. on Login and Respawn).
     pub fn reset_dimension_state(&mut self) {
         self.entities.clear();
+        self.placeholder_entities.clear();
+        self.recent_blocks.clear();
         self.containers.clear();
         self.in_vehicle = false;
         self.vehicle_entity_id = None;
@@ -240,32 +274,60 @@ impl ConnectionTranslator {
             }
             ProtocolState::Status => TranslationActions::forward_one(packet_id, payload.to_vec()),
             ProtocolState::Login => login::translate_c2s(packet_id, payload, &mut self.session)?,
-            ProtocolState::Configuration => {
-                configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
-            }
+            ProtocolState::Configuration => configuration::translate_c2s(
+                packet_id,
+                payload,
+                &mut self.sunrise_payloads,
+                &mut self.menu_extra_revision,
+            )?,
             ProtocolState::Play => {
-                let mut actions = play::translate_c2s(self, packet_id, payload)?;
-                for (id, payload) in &mut actions.forward {
-                    if let Some(new) = registry.filter_serverbound_play(*id, &self.session, payload)
+                let mut actions = play::translate_c2s(self, packet_id, payload, registry)?;
+                let mut filtered_forward = Vec::with_capacity(actions.forward.len());
+                for (id, payload) in actions.forward {
+                    // Phase-control ack bypasses Play filters so client/server state stays in sync.
+                    if id == play::c2s_767::CONFIGURATION_ACKNOWLEDGED {
+                        filtered_forward.push((id, payload));
+                        continue;
+                    }
+                    if let Some(res) =
+                        registry.filter_serverbound_play_packets(id, &self.session, &payload)
                     {
-                        *payload = new;
+                        filtered_forward.extend(res.packets);
+                        actions.reply_to_sender.extend(res.replies);
+                    } else {
+                        filtered_forward.push((id, payload));
                     }
                 }
+                actions.forward = filtered_forward;
                 actions
             }
         };
         if let Some(next) = actions.next_state {
             match (self.c2s_state, next) {
                 (ProtocolState::Play, ProtocolState::Configuration) => {
-                    // Only transition C2S state; S2C may already have transitioned on StartConfiguration.
-                    self.c2s_state = ProtocolState::Configuration;
-                    if matches!(self.sunrise_payloads, configuration::SunrisePayloadState::Idle) {
-                        self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
-                            pending_finish: None,
-                        };
-                        actions
-                            .reply_to_sender
-                            .push(configuration::encode_sunrise_payloads_query());
+                    if actions
+                        .forward
+                        .iter()
+                        .any(|(id, _)| *id == play::c2s_767::CONFIGURATION_ACKNOWLEDGED)
+                    {
+                        // Only transition C2S state; S2C may already have transitioned on StartConfiguration.
+                        self.c2s_state = ProtocolState::Configuration;
+                        self.reset_dimension_state();
+                        self.c2s_play_remap = None;
+                        if matches!(self.sunrise_payloads, configuration::SunrisePayloadState::Idle)
+                        {
+                            self.sunrise_payloads =
+                                configuration::SunrisePayloadState::AwaitingOffer {
+                                    pending_finish: None,
+                                };
+                            self.menu_extra_revision = 0;
+                            actions
+                                .reply_to_sender
+                                .push(configuration::encode_sunrise_payloads_query());
+                            actions
+                                .reply_to_sender
+                                .push(configuration::encode_menu_extra_query());
+                        }
                     }
                 }
                 (_, ProtocolState::Configuration) => {
@@ -273,9 +335,13 @@ impl ConnectionTranslator {
                     self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
                         pending_finish: None,
                     };
+                    self.menu_extra_revision = 0;
                     actions
                         .reply_to_sender
                         .push(configuration::encode_sunrise_payloads_query());
+                    actions
+                        .reply_to_sender
+                        .push(configuration::encode_menu_extra_query());
                     self.c2s_state = ProtocolState::Configuration;
                     self.s2c_state = ProtocolState::Configuration;
                 }
@@ -319,15 +385,33 @@ impl ConnectionTranslator {
         if let Some(next) = actions.next_state {
             match (self.s2c_state, next) {
                 (ProtocolState::Play, ProtocolState::Configuration) => {
-                    // Keep c2s_state == Play so in-flight C2S Play packets still route to play::translate_c2s.
+                    // Keep c2s_state == Play (along with Play container cache and remap snapshot)
+                    // so in-flight C2S Play packets arriving before CONFIGURATION_ACKNOWLEDGED
+                    // still resolve against the Play-era state while Configuration refills `self.remap`.
                     self.s2c_state = ProtocolState::Configuration;
+                    if self.c2s_state == ProtocolState::Play {
+                        self.c2s_play_remap = Some(std::mem::take(&mut self.remap));
+                        self.placeholder_entities.clear();
+                    } else {
+                        self.reset_dimension_state();
+                        self.remap.clear();
+                        self.c2s_play_remap = None;
+                    }
+                    self.dimension_types.clear();
+                    self.menu_extra_revision = 0;
                     self.negotiator.reset_split();
                     self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
                         pending_finish: None,
                     };
                     actions
+                        .lifecycle_events
+                        .push(LifecycleEvent::StartConfiguration);
+                    actions
                         .forward
                         .push(configuration::encode_sunrise_payloads_query());
+                    actions
+                        .forward
+                        .push(configuration::encode_menu_extra_query());
                 }
                 _ => {
                     self.s2c_state = next;

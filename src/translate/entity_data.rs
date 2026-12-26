@@ -7,6 +7,7 @@
 //! and `classes_generated.rs`).
 
 use crate::api::BridgeRegistry;
+use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::{item, particle, text};
 use crate::vanilla_registries::{is_ageable_mob_767, ENTITY_767_PLAYER};
@@ -367,15 +368,43 @@ fn skip_inline_wolf_variant_767(r: &mut Reader<'_>) -> WireResult<()> {
     Ok(())
 }
 
-/// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`).
-///
-/// Always terminates the emitted entry list with `0xFF`. If an embedded `ItemStack` reports
-/// `!synced`, a `Particle` / `Particles` entry fails or drains the buffer, or an unknown `767`
-/// serializer ID is encountered, decoding stops cleanly and emits `0xFF` so the packet remains
-/// wire-valid for Sunrise `26.3` clients.
+/// Expected `777` serializers for base `Entity` metadata indices `0..=7`.
+const ENTITY_BASE_SER_777: [i32; 8] = [
+    ser_777::BYTE,               // 0: shared flags
+    ser_777::INT,                // 1: air supply
+    ser_777::OPTIONAL_COMPONENT, // 2: custom name
+    ser_777::BOOLEAN,            // 3: custom name visible
+    ser_777::BOOLEAN,            // 4: silent
+    ser_777::BOOLEAN,            // 5: no gravity
+    ser_777::POSE,               // 6: pose
+    ser_777::INT,                // 7: ticks frozen
+];
+
+#[cfg(test)]
 pub fn translate_set_entity_data_767_to_777(
     payload: &[u8],
     entity_type_767: Option<i32>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    translate_set_entity_data_767_to_777_with_placeholder(
+        payload,
+        entity_type_767,
+        false,
+        remap,
+        registry,
+    )
+}
+
+/// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`).
+///
+/// When `is_placeholder` is `true`, only validated base `Entity` indices (`0..=7`) are emitted;
+/// all entries `>= 8` and serializer mismatches are consumed and dropped safely.
+/// Always terminates the emitted entry list with `0xFF`.
+pub fn translate_set_entity_data_767_to_777_with_placeholder(
+    payload: &[u8],
+    entity_type_767: Option<i32>,
+    is_placeholder: bool,
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
@@ -392,11 +421,36 @@ pub fn translate_set_entity_data_767_to_777(
         }
         let ser_767 = r.varint()?;
         if !(0..=ser_767::QUATERNION).contains(&ser_767) {
-            // Unknown modded serializer: trailing wire length is unknown, terminate cleanly.
+            let ser_name = remap
+                .entity_data_serializer_name(ser_767)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("unknown:serializer_{ser_767}"));
+            diag::warn_once(
+                "unknown_entity_data_serializer",
+                &ser_name,
+                &format!(
+                    "unknown entity data serializer '{ser_name}' (wire id {ser_767}) on entity {entity_id}; terminating metadata cleanly"
+                ),
+            );
             break;
         }
 
-        let action = classify_entry(entity_type_767, index_767, ser_767);
+        let action = if is_placeholder {
+            if let (Some(&expected_ser), Some(mapped_ser)) = (
+                ENTITY_BASE_SER_777.get(index_767 as usize),
+                map_serializer_767_to_777(ser_767),
+            ) {
+                if mapped_ser == expected_ser {
+                    EntryAction::Standard { index_777: index_767 }
+                } else {
+                    EntryAction::Drop
+                }
+            } else {
+                EntryAction::Drop
+            }
+        } else {
+            classify_entry(entity_type_767, index_767, ser_767)
+        };
 
         match action {
             EntryAction::PlayerMainHand => {
@@ -467,14 +521,26 @@ pub fn translate_set_entity_data_767_to_777(
             | ser_767::DIRECTION
             | ser_767::OPTIONAL_UNSIGNED_INT
             | ser_767::POSE
-            | ser_767::CAT_VARIANT
-            | ser_767::FROG_VARIANT
             | ser_767::SNIFFER_STATE
             | ser_767::ARMADILLO_STATE => {
                 let v = r.varint()?;
                 if let Some((idx, ser)) = target {
                     emit_entry_header(&mut w, idx, ser);
                     w.varint(v);
+                }
+            }
+            ser_767::CAT_VARIANT => {
+                let v = r.varint()?;
+                if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_cat_variant(v)) {
+                    emit_entry_header(&mut w, idx, ser);
+                    w.varint(mapped);
+                }
+            }
+            ser_767::FROG_VARIANT => {
+                let v = r.varint()?;
+                if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_frog_variant(v)) {
+                    emit_entry_header(&mut w, idx, ser);
+                    w.varint(mapped);
                 }
             }
             ser_767::LONG => {
@@ -617,20 +683,31 @@ pub fn translate_set_entity_data_767_to_777(
             }
             ser_767::PARTICLE => {
                 let mut tmp = Writer::new();
-                if particle::translate_particle_options_767_to_777(
+                let synced = match particle::translate_particle_options_767_to_777(
                     &mut r, &mut tmp, remap, registry,
-                )
-                .is_err()
-                {
-                    // Unknown/modded particle: trailing option length is unknown, stop cleanly.
-                    break;
-                }
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        diag::warn_once(
+                            "entity_data_particle_truncated",
+                            &format!("particle_{entity_id}"),
+                            &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown particle"),
+                        );
+                        break;
+                    }
+                };
                 if let Some((idx, ser)) = target {
                     emit_entry_header(&mut w, idx, ser);
                     w.bytes(&tmp.data);
                 }
-                if r.remaining() == 0 {
-                    // An `ITEM` particle with an unknown component may have drained the buffer.
+                if !synced || r.remaining() == 0 {
+                    if !synced {
+                        diag::warn_once(
+                            "entity_data_particle_truncated",
+                            &format!("particle_item_{entity_id}"),
+                            &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown component in ITEM particle"),
+                        );
+                    }
                     break;
                 }
             }
@@ -640,15 +717,30 @@ pub fn translate_set_entity_data_767_to_777(
                 let mut stop_after = false;
                 for i in 0..count {
                     let mut tmp = Writer::new();
-                    if particle::translate_particle_options_767_to_777(
+                    let synced = match particle::translate_particle_options_767_to_777(
                         &mut r, &mut tmp, remap, registry,
-                    )
-                    .is_err()
-                    {
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            diag::warn_once(
+                                "entity_data_particle_truncated",
+                                &format!("particles_{entity_id}"),
+                                &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown particle"),
+                            );
+                            stop_after = true;
+                            break;
+                        }
+                    };
+                    chunks.push(tmp.data);
+                    if !synced {
+                        diag::warn_once(
+                            "entity_data_particle_truncated",
+                            &format!("particles_item_{entity_id}"),
+                            &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown component in ITEM particle"),
+                        );
                         stop_after = true;
                         break;
                     }
-                    chunks.push(tmp.data);
                     if r.remaining() == 0 {
                         if i + 1 < count || target.is_some() {
                             stop_after = true;
@@ -673,8 +765,23 @@ pub fn translate_set_entity_data_767_to_777(
                 let level = r.varint()?;
                 if let Some((idx, ser)) = target {
                     emit_entry_header(&mut w, idx, ser);
-                    w.varint(v_type);
-                    w.varint(profession);
+                    // Resolve fallbacks through runtime registry (static defaults: plains = 2, none = 0).
+                    let mapped_type = remap.remap_villager_type(v_type).unwrap_or_else(|| {
+                        crate::vanilla_registries::vanilla_villager_type_name_to_777(
+                            "minecraft:plains",
+                        )
+                        .unwrap_or(2)
+                    });
+                    let mapped_prof = remap.remap_villager_profession(profession).unwrap_or_else(
+                        || {
+                            crate::vanilla_registries::vanilla_villager_profession_name_to_777(
+                                "minecraft:none",
+                            )
+                            .unwrap_or(0)
+                        },
+                    );
+                    w.varint(mapped_type);
+                    w.varint(mapped_prof);
                     w.varint(level);
                 }
             }
@@ -687,9 +794,11 @@ pub fn translate_set_entity_data_767_to_777(
                 }
                 if holder == 0 {
                     skip_inline_wolf_variant_767(&mut r)?;
-                } else if let Some((idx, ser)) = target {
+                } else if let (Some((idx, ser)), Some(mapped)) =
+                    (target, remap.remap_wolf_variant(holder - 1))
+                {
                     emit_entry_header(&mut w, idx, ser);
-                    w.varint(holder - 1);
+                    w.varint(mapped);
                 }
             }
             ser_767::OPTIONAL_GLOBAL_POS => {
@@ -728,9 +837,11 @@ pub fn translate_set_entity_data_767_to_777(
                         w.bool(false); // title absent
                         w.bool(false); // author absent
                     }
-                } else if let Some((idx, ser)) = target {
+                } else if let (Some((idx, ser)), Some(mapped)) =
+                    (target, remap.remap_painting_variant_holder(holder))
+                {
                     emit_entry_header(&mut w, idx, ser);
-                    w.varint(holder);
+                    w.varint(mapped);
                 }
             }
             _ => break,
@@ -1365,7 +1476,7 @@ mod tests {
 
         assert_eq!(r.u8().unwrap(), 20);
         assert_eq!(r.varint().unwrap(), ser_777::CAT_VARIANT);
-        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 8); // siamese: 767 id 3 -> 777 id 8
 
         assert_eq!(r.u8().unwrap(), 22);
         assert_eq!(r.varint().unwrap(), ser_777::WOLF_VARIANT);
@@ -1374,7 +1485,7 @@ mod tests {
         // Inline wolf variant at 23 was dropped.
         assert_eq!(r.u8().unwrap(), 17);
         assert_eq!(r.varint().unwrap(), ser_777::FROG_VARIANT);
-        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 0); // cold: 767 id 2 -> 777 id 0
 
         assert_eq!(r.u8().unwrap(), 8);
         assert_eq!(r.varint().unwrap(), ser_777::PAINTING_VARIANT);
@@ -1496,6 +1607,151 @@ mod tests {
         let _item = r.varint().unwrap();
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn sanitizes_placeholder_entity_metadata_and_counts_truncation_diagnostics() {
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        src.varint(99);
+        // idx 0 BYTE (valid base Entity field -> kept)
+        src.u8(0);
+        src.varint(ser_767::BYTE);
+        src.i8(0x20);
+        // idx 0 INT (mismatched serializer type for base Entity slot 0 -> stripped)
+        src.u8(0);
+        src.varint(ser_767::INT);
+        src.varint(7);
+        // idx 2 OPTIONAL_COMPONENT (valid base Entity field -> kept)
+        src.u8(2);
+        src.varint(ser_767::OPTIONAL_COMPONENT);
+        src.bool(false);
+        // idx 15 INT (modded entity subclass index >= 8 -> stripped)
+        src.u8(15);
+        src.varint(ser_767::INT);
+        src.varint(42);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777_with_placeholder(
+            &src.data, None, true, &remap, &reg,
+        )
+        .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 99);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), ser_777::BYTE);
+        assert_eq!(r.i8().unwrap(), 0x20);
+        assert_eq!(r.u8().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_COMPONENT);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // Unknown serializer logs diagnostic once.
+        crate::diag::reset_key("unknown_entity_data_serializer", "unknown:serializer_77");
+        let mut bad_ser = Writer::new();
+        bad_ser.varint(100);
+        bad_ser.u8(5);
+        bad_ser.varint(77);
+        bad_ser.u8(0);
+        bad_ser.u8(END_OF_DATA);
+        let _ = translate_set_entity_data_767_to_777(&bad_ser.data, None, &remap, &reg).unwrap();
+        assert_eq!(
+            crate::diag::count("unknown_entity_data_serializer", "unknown:serializer_77"),
+            1
+        );
+
+        // Unknown particle truncates and increments diagnostic counter.
+        crate::diag::reset_key("entity_data_particle_truncated", "particle_101");
+        let mut bad_p = Writer::new();
+        bad_p.varint(101);
+        bad_p.u8(10);
+        bad_p.varint(ser_767::PARTICLE);
+        bad_p.varint(9999);
+        bad_p.u8(END_OF_DATA);
+        let _ = translate_set_entity_data_767_to_777(&bad_p.data, None, &remap, &reg).unwrap();
+        assert_eq!(
+            crate::diag::count("entity_data_particle_truncated", "particle_101"),
+            1
+        );
+    }
+
+    #[test]
+    fn remaps_villager_data_and_drops_out_of_range_painting_variant() {
+        let mut remap = RemapTable::new();
+        remap.record_villager_type(50, "mymod:sky".into());
+        remap.record_villager_profession(60, "minecraft:librarian".into());
+        remap.record_synced_registry(
+            "minecraft:painting_variant",
+            vec!["minecraft:kebab".into(), "minecraft:aztec".into()],
+        );
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        src.varint(12);
+        // VILLAGER_DATA: unknown modded type 50 -> plains(2), shifted librarian 60 -> 9, level 3.
+        src.u8(18);
+        src.varint(ser_767::VILLAGER_DATA);
+        src.varint(50);
+        src.varint(60);
+        src.varint(3);
+        // Out-of-range painting variant holder (5 > synced len 2) -> dropped.
+        src.u8(8);
+        src.varint(ser_767::PAINTING_VARIANT);
+        src.varint(5);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 12);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), ser_777::VILLAGER_DATA);
+        assert_eq!(r.varint().unwrap(), 2); // plains fallback
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::vanilla_registries::vanilla_villager_profession_name_to_777("minecraft:librarian")
+                .unwrap()
+        );
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn villager_data_fallbacks_respect_runtime_registry_overrides() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:villager_type": { "entries": { "minecraft:plains": { "protocol_id": 5 } } },
+            "minecraft:villager_profession": { "entries": { "minecraft:none": { "protocol_id": 4 } } }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let mut remap = RemapTable::new();
+        remap.record_villager_type(50, "mymod:sky".into());
+        remap.record_villager_profession(60, "mymod:alchemist".into());
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        src.varint(19);
+        src.u8(18);
+        src.varint(ser_767::VILLAGER_DATA);
+        src.varint(50);
+        src.varint(60);
+        src.varint(2);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 19);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), ser_777::VILLAGER_DATA);
+        assert_eq!(r.varint().unwrap(), 5); // runtime plains
+        assert_eq!(r.varint().unwrap(), 4); // runtime none
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }
 }

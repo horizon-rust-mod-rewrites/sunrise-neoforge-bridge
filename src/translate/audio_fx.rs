@@ -53,10 +53,6 @@ const BLOCK_INTERACTION_KEEP: i32 = 0;
 const BLOCK_INTERACTION_DESTROY: i32 = 1;
 const BLOCK_INTERACTION_DESTROY_WITH_DECAY: i32 = 2;
 
-/// Sunrise `26.3` (`777`) simple particle IDs used in `Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES`.
-const PARTICLE_777_POOF: i32 = 69;
-const PARTICLE_777_SMOKE: i32 = 72;
-
 /// Fallback sound resource name used by `EXPLODE` when a sound registry ID is unknown.
 const DEFAULT_EXPLODE_SOUND: &str = "minecraft:entity.generic.explode";
 
@@ -235,18 +231,31 @@ pub fn translate_explode_767_to_777(
 
     let mut small_w = Writer::new();
     let mut large_w = Writer::new();
-    particle::translate_particle_options_767_to_777(&mut r, &mut small_w, remap, registry)?;
-    particle::translate_particle_options_767_to_777(&mut r, &mut large_w, remap, registry)?;
+    let small_synced =
+        particle::translate_particle_options_767_to_777(&mut r, &mut small_w, remap, registry)?;
+    let large_synced = if small_synced {
+        particle::translate_particle_options_767_to_777(&mut r, &mut large_w, remap, registry)?
+    } else {
+        large_w.varint(particle::poof_particle_id_777());
+        false
+    };
 
     let mut sound_w = Writer::new();
-    translate_sound_holder_767_to_777(&mut r, &mut sound_w, remap)?;
+    if small_synced && large_synced {
+        translate_sound_holder_767_to_777(&mut r, &mut sound_w, remap)?;
+    } else {
+        // Buffer was drained by an unknown component inside an ITEM particle; emit generic explode sound.
+        sound_w.varint(0);
+        sound_w.string("minecraft:entity.generic.explode");
+        sound_w.bool(false);
+    }
 
     let destroys_blocks = matches!(
         block_interaction,
         BLOCK_INTERACTION_DESTROY | BLOCK_INTERACTION_DESTROY_WITH_DECAY
     );
     let is_small = radius < 2.0 || block_interaction == BLOCK_INTERACTION_KEEP;
-    let chosen_particle = if is_small {
+    let chosen_particle = if is_small || !small_synced {
         &small_w.data
     } else {
         &large_w.data
@@ -271,11 +280,11 @@ pub fn translate_explode_767_to_777(
     if destroys_blocks {
         // Match `Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES` (`sunrise-sim/src/lan/server_effects.rs`).
         w.varint(2);
-        w.varint(PARTICLE_777_POOF);
+        w.varint(particle::poof_particle_id_777());
         w.f32(0.5);
         w.f32(1.0);
         w.varint(1);
-        w.varint(PARTICLE_777_SMOKE);
+        w.varint(particle::smoke_particle_id_777());
         w.f32(1.0);
         w.f32(1.0);
         w.varint(1);
@@ -311,6 +320,8 @@ pub fn translate_explode_767_to_777(
 mod tests {
     use super::*;
 
+    const PARTICLE_777_POOF: i32 = 69;
+    const PARTICLE_777_SMOKE: i32 = 72;
     const SOUND_767_GENERIC_EXPLODE: i32 = 576;
     const SOUND_777_GENERIC_EXPLODE: i32 = 703;
     const SOUND_767_GOAT_HORN_MISSING: i32 = 617;
@@ -772,5 +783,92 @@ mod tests {
         assert_eq!(out.string(MAX_IDENT_LEN).unwrap(), DEFAULT_EXPLODE_SOUND);
         assert!(!out.bool().unwrap());
         assert_eq!(out.remaining(), 0);
+    }
+
+    #[test]
+    fn explode_handles_unsynced_particle_without_eof() {
+        let remap = RemapTable::new();
+        let registry = BridgeRegistry::new();
+        let mut p = Writer::new();
+        p.f64(0.0);
+        p.f64(64.0);
+        p.f64(0.0);
+        p.f32(3.0);
+        p.varint(0); // 0 affected blocks
+        p.f32(0.0);
+        p.f32(0.0);
+        p.f32(0.0);
+        p.varint(BLOCK_INTERACTION_KEEP);
+        // small_particle = ITEM (44) with unknown component 99 draining the buffer
+        p.varint(44);
+        p.varint(1);
+        p.varint(10);
+        p.varint(1);
+        p.varint(0);
+        p.bytes(&[99, 0xDE, 0xAD]);
+
+        let packets = translate_explode_767_to_777(&p.data, &remap, &registry).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, ids_777::EXPLODE);
+        let mut r = Reader::new(&packets[0].1);
+        let _ = (r.f64().unwrap(), r.f64().unwrap(), r.f64().unwrap(), r.f32().unwrap());
+        assert_eq!(r.i32().unwrap(), 0);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 57); // id_777::ITEM
+        assert_eq!(r.varint().unwrap(), 10); // item_id
+        assert_eq!(r.varint().unwrap(), 1); // count
+        assert_eq!(r.varint().unwrap(), 0); // added
+        assert_eq!(r.varint().unwrap(), 0); // removed
+        // Generic explode sound fallback emitted instead of EOF.
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(MAX_IDENT_LEN).unwrap(), DEFAULT_EXPLODE_SOUND);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 0);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn explode_uses_runtime_poof_and_smoke_particle_ids() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        let json = r#"{
+            "minecraft:particle_type": {
+                "entries": {
+                    "minecraft:poof": { "protocol_id": 201 },
+                    "minecraft:smoke": { "protocol_id": 202 }
+                }
+            }
+        }"#;
+        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
+
+        let remap = RemapTable::new();
+        let registry = BridgeRegistry::new();
+        let mut p = Writer::new();
+        p.f64(1.0);
+        p.f64(64.0);
+        p.f64(2.0);
+        p.f32(4.0);
+        p.varint(0);
+        p.f32(0.0);
+        p.f32(0.0);
+        p.f32(0.0);
+        p.varint(BLOCK_INTERACTION_DESTROY);
+        p.varint(PARTICLE_767_EXPLOSION);
+        p.varint(PARTICLE_767_EXPLOSION_EMITTER);
+        write_inline_sound(&mut p, DEFAULT_EXPLODE_SOUND, None);
+
+        let packets = translate_explode_767_to_777(&p.data, &remap, &registry).unwrap();
+        let mut r = Reader::new(&packets[0].1);
+        let _ = (r.f64().unwrap(), r.f64().unwrap(), r.f64().unwrap(), r.f32().unwrap());
+        assert_eq!(r.i32().unwrap(), 0);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), PARTICLE_777_EXPLOSION_EMITTER);
+        assert_eq!(r.varint().unwrap(), 0); // inline sound
+        let _ = r.string(MAX_IDENT_LEN).unwrap();
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 201); // runtime poof
+        let _ = (r.f32().unwrap(), r.f32().unwrap(), r.varint().unwrap());
+        assert_eq!(r.varint().unwrap(), 202); // runtime smoke
     }
 }

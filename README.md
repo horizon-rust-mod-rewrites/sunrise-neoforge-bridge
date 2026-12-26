@@ -141,27 +141,30 @@ Every public signature uses only `std` types and `#[non_exhaustive]` bridge stru
 ### Vanilla Play Packet Filters
 - `register_clientbound_play_filter(packet_id, filter)`: sees the 767 payload before the bridge translates it, including fields a server mod added
 - `register_serverbound_play_filter(packet_id, filter)`: sees the 767 payload after the bridge translated it
+- `register_clientbound_play_packet_filter(packet_id, filter)` / `register_serverbound_play_packet_filter(packet_id, filter)`: 1-to-many filters returning `FilterAction` (`PassThrough | Drop | Replace { packets, replies }`)
 
-Both take a 1.21.1 (767) packet ID and an `Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>>`. `Some` replaces the payload, `None` leaves it.
-
-### Content Mappers (Namespace-Scoped)
-- `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`)
-- `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Without it a block counts as one state, and the names of the modded blocks after it are wrong if it has more.
-- `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`)
-- `register_entity_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`)
+### Content Mappers & Codec Hooks
+- `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`) / `register_contextual_block_mapper(namespace, mapper)`
+- `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Block-state reconstruction stops at the first uncounted modded block so later blocks do not receive reconstructed state ranges until its counter is supplied (retaining one initial state only for an uncounted trailing modded block when no vanilla block follows).
+- `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_extended_item_mapper(namespace, mapper)` returning `MappedItem` (with optional synthesized `ITEM_NAME`, appended `LORE`, and `EquippableSlot`)
+- `register_entity_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_contextual_entity_mapper(namespace, mapper)`
+- `register_data_component_decoder`, `register_particle_option_decoder`, `register_command_argument_skipper`, `register_entity_interact_mode`
 
 ### Fallback Provider Hooks (for `sunrise-force-join-neoforge`)
 - `ChannelProbeRequest` (`#[non_exhaustive]`): `server_address: String`, `rejection_reason: String`, `advertised_channels: Vec<ChannelSpec>`
 - `register_channel_probe_provider(provider)`: invoked when a NeoForge server rejects channel negotiation (`minecraft:disconnect` / setup failure), letting a plugin probe/parse missing channels and supply extra `ChannelSpec` entries for reconnect.
-- `register_fallback_block_mapper(mapper)` (`Fn(&str) -> Option<u32>`)
-- `register_fallback_item_mapper(mapper)` (`Fn(&str) -> Option<i32>`)
-- `register_fallback_entity_mapper(mapper)` (`Fn(&str) -> Option<i32>`)
+- `register_fallback_block_mapper(mapper)` / `register_fallback_contextual_block_mapper(mapper)`
+- `register_fallback_item_mapper(mapper)` / `register_fallback_extended_item_mapper(mapper)`
+- `register_fallback_entity_mapper(mapper)` / `register_fallback_contextual_entity_mapper(mapper)`
 
 Namespace mappers always take precedence over fallback mappers; fallback mappers are consulted only when no namespace-specific mapper claims the ID.
 
-### Session Lifecycle & Server Matchers
-- `SessionInfo` (`#[non_exhaustive]`): `server_address: String`, `player_name: String`, `player_uuid: [u8; 16]`
-- `register_session_hooks(on_connect, on_disconnect)`
+> **Placeholder mounts (`SET_PASSENGERS`)**: Sunrise's `Entity.couldAcceptPassenger` rejects `minecraft:armor_stand` (`api::entity_placeholders::ARMOR_STAND = 5`). Downstream mods remapping rideable modded entities (seats, vehicles, contraptions) should map them to `api::entity_placeholders::MINECART` (`86`) or `api::entity_placeholders::OAK_BOAT` (`90`) instead so mounting and dismounting succeed cleanly.
+
+### Session Lifecycle, Runtime Registries & Server Matchers
+- `SessionInfo` (`#[non_exhaustive]`): `server_address: String`, `player_name: String`, `player_uuid: [u8; 16]`, `connection_id: u64`
+- `register_session_hooks(on_connect, on_disconnect)`, `register_session_respawn_hook`, `register_session_reconfigure_hook`, `register_session_lifecycle_hooks` (invoked outside registry and translator locks)
+- `load_sunrise_registries_json(path)` / `load_sunrise_registries_json_str(json)` (or set `SUNRISE_REGISTRIES_JSON`) to guard against ID drift and apply runtime overrides. Must be called at startup or while no bridged sessions are active (returns `Err` during an active session).
 - `register_server_matcher(matcher)`: optional predicate `Fn(&str) -> Option<String>` to intercept custom server addresses without requiring the `nf://` prefix.
 
 ---
