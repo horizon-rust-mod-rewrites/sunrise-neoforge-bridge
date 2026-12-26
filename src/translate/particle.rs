@@ -38,9 +38,9 @@
 //!   max_speed: 3xf32, count: VarInt, randomization: VarInt)`.
 
 use crate::api::BridgeRegistry;
+use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::item;
-use crate::vanilla_registries::map_vanilla_particle_767_to_777;
 use crate::wire::{Reader, WireError, WireResult, Writer};
 
 /// Sunrise `26.3` (`777`) built-in particle IDs needed for option dispatch.
@@ -83,21 +83,41 @@ fn pack_opaque_rgb(r: f32, g: f32, b: f32) -> i32 {
 
 /// Translate one `767` `ParticleTypes.STREAM_CODEC` entry into `777` wire format.
 ///
-/// Returns `Err(WireError::LimitExceeded("unknown particle type"))` for unmapped
-/// modded/unknown particle IDs because their trailing option byte length cannot be
-/// determined without a registry codec. Note: for `item` particles carrying an
-/// unknown/modded data component, `item::translate_slot_to_template_767_to_777`
-/// drains the remaining buffer to keep the emitted `ItemStackTemplate` valid.
+/// Returns `Ok(true)` if `r` stayed aligned at the end of the particle, `Ok(false)` if an
+/// `item` particle contained an unknown/modded data component that drained the buffer, or
+/// `Err(WireError::LimitExceeded("unknown particle type"))` when an unmapped particle has
+/// no registered [`crate::api::ParticleOptionDecoder`].
 pub fn translate_particle_options_767_to_777(
     r: &mut Reader<'_>,
     w: &mut Writer,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<()> {
+) -> WireResult<bool> {
     let id_767 = r.varint()?;
-    let id_777 = map_vanilla_particle_767_to_777(id_767)
-        .ok_or(WireError::LimitExceeded("unknown particle type"))?;
+    let Some(id_777) = remap.remap_particle(id_767) else {
+        let name = remap
+            .particle_resource_name(id_767)
+            .unwrap_or_else(|| format!("unknown:particle_{id_767}"));
+        if let Some(decoded) = registry.decode_particle_option(&name, r.rest()) {
+            if decoded.consumed <= r.remaining() {
+                let _ = r.bytes(decoded.consumed)?;
+                if let Some(bytes) = decoded.replacement_777 {
+                    w.bytes(&bytes);
+                } else {
+                    w.varint(id_777::POOF);
+                }
+                return Ok(true);
+            }
+        }
+        diag::warn_once(
+            "unknown_particle",
+            &name,
+            &format!("unknown particle '{name}' (wire id {id_767}); option byte length unknown"),
+        );
+        return Err(WireError::LimitExceeded("unknown particle type"));
+    };
 
+    let mut synced = true;
     match id_777 {
         id_777::BLOCK | id_777::BLOCK_MARKER | id_777::FALLING_DUST | id_777::DUST_PILLAR => {
             let state_767 = r.varint()?;
@@ -151,7 +171,7 @@ pub fn translate_particle_options_767_to_777(
                 w.varint(id_777::POOF);
             } else {
                 let mut tmp = Writer::new();
-                let _synced = item::translate_slot_to_template_767_to_777(r, &mut tmp, remap, registry)?;
+                synced = item::translate_slot_to_template_767_to_777(r, &mut tmp, remap, registry)?;
                 let mapped_item = Reader::new(&tmp.data).varint()?;
                 if mapped_item <= 0 {
                     w.varint(id_777::POOF);
@@ -212,7 +232,7 @@ pub fn translate_particle_options_767_to_777(
             w.varint(id_777);
         }
     }
-    Ok(())
+    Ok(synced)
 }
 
 /// Translate `ClientboundLevelParticlesPacket` (`767` `0x29` -> `777` `0x30` / `48`).
@@ -233,7 +253,7 @@ pub fn translate_level_particles_767_to_777(
     let count = r.i32()?;
 
     let mut w = Writer::with_capacity(payload.len() + 16);
-    translate_particle_options_767_to_777(&mut r, &mut w, remap, registry)?;
+    let _synced = translate_particle_options_767_to_777(&mut r, &mut w, remap, registry)?;
     // 1.21.1's single `overrideLimiter` (`longDistance`) governed both distance and
     // particle-setting limits; mirror it into both 777 booleans.
     w.bool(long_distance); // override_limiter
@@ -595,5 +615,49 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 60); // count (VarInt in 777)
         assert_eq!(r.varint().unwrap(), 0); // randomization (default gaussian)
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn particle_decoder_and_item_unsynced_propagation() {
+        let mut remap = RemapTable::new();
+        remap.record_particle(120, "modx:spark".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_particle_option_decoder(
+            "modx".to_owned(),
+            std::sync::Arc::new(|name, rest| {
+                if name == "modx:spark" && rest.len() >= 2 {
+                    let mut w = Writer::new();
+                    w.varint(id_777::POOF);
+                    Some(crate::api::DecodedParticle::replace(2, w.data))
+                } else {
+                    None
+                }
+            }),
+        );
+
+        let mut src = Writer::new();
+        src.varint(120);
+        src.bytes(&[0xAA, 0xBB]);
+        src.u8(0x7F); // trailing sentinel byte must remain unconsumed
+        let mut r = Reader::new(&src.data);
+        let mut out = Writer::new();
+        let synced = translate_particle_options_767_to_777(&mut r, &mut out, &remap, &reg).unwrap();
+        assert!(synced);
+        assert_eq!(r.rest(), &[0x7F]);
+        assert_eq!(Reader::new(&out.data).varint().unwrap(), id_777::POOF);
+
+        // ITEM particle (44) carrying unknown modded component 99 must return Ok(false).
+        let mut item_p = Writer::new();
+        item_p.varint(44);
+        item_p.varint(1); // count
+        item_p.varint(10); // item
+        item_p.varint(1); // added
+        item_p.varint(0); // removed
+        item_p.bytes(&[99, 0xDE, 0xAD]);
+        let mut ir = Reader::new(&item_p.data);
+        let mut iout = Writer::new();
+        let is_synced =
+            translate_particle_options_767_to_777(&mut ir, &mut iout, &remap, &reg).unwrap();
+        assert!(!is_synced);
     }
 }

@@ -40,16 +40,41 @@ pub fn translate_update_tags_767_to_777(
                 match normalized {
                     "block" => {
                         if id >= 0 {
-                            remapped_ids.push(remap.remap_block_registry(id as u32, registry) as i32);
+                            if let Some(mapped) = remap.remap_block_registry_opt(id as u32, registry)
+                            {
+                                remapped_ids.push(mapped as i32);
+                            }
                         } else {
                             remapped_ids.push(id);
                         }
                     }
-                    "item" => remapped_ids.push(remap.remap_item(id, registry)),
-                    "entity_type" => remapped_ids.push(remap.remap_entity(id, registry)),
-                    "fluid" => remapped_ids.push(remap.remap_fluid(id)),
-                    "mob_effect" => remapped_ids.push(remap.remap_mob_effect(id)),
-                    "attribute" => remapped_ids.push(remap.remap_attribute(id)),
+                    "item" => {
+                        let outcome = remap.remap_item_detailed(id, registry);
+                        if outcome.is_mapped {
+                            remapped_ids.push(outcome.item_id_777);
+                        }
+                    }
+                    "entity_type" => {
+                        let outcome = remap.remap_entity_with_context(id, None, None, registry);
+                        if outcome.is_mapped {
+                            remapped_ids.push(outcome.id_777);
+                        }
+                    }
+                    "fluid" => {
+                        if let Some(mapped) = remap.remap_fluid(id) {
+                            remapped_ids.push(mapped);
+                        }
+                    }
+                    "mob_effect" => {
+                        if let Some(mapped) = remap.remap_mob_effect(id) {
+                            remapped_ids.push(mapped);
+                        }
+                    }
+                    "attribute" => {
+                        if let Some(mapped) = remap.remap_attribute(id) {
+                            remapped_ids.push(mapped);
+                        }
+                    }
                     "block_entity_type" => {
                         if let Some(mapped) = remap.remap_block_entity_type(id) {
                             remapped_ids.push(mapped);
@@ -191,5 +216,40 @@ mod tests {
         let reg = BridgeRegistry::new();
         let out = translate_update_tags_767_to_777(&[0], &remap, &reg).unwrap();
         assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn drops_unmapped_modded_and_unknown_vanilla_tag_entries() {
+        let mut remap = RemapTable::new();
+        remap.record_item(500, "mymod:unclaimed".into());
+        remap.record_item(501, "minecraft:not_a_real_item".into());
+        remap.record_fluid(70, "mymod:oil".into());
+        remap.record_mob_effect(80, "minecraft:fake_effect".into());
+        remap.record_attribute(90, "mymod:mana".into());
+        let reg = BridgeRegistry::new();
+
+        let mut w = Writer::new();
+        w.varint(4);
+        for (registry, ids) in [
+            ("minecraft:item", vec![500, 501, 1]),
+            ("minecraft:fluid", vec![70, 1]),
+            ("minecraft:mob_effect", vec![80, 0]),
+            ("minecraft:attribute", vec![90]),
+        ] {
+            w.string(registry);
+            w.varint(1);
+            w.string("test:tag");
+            w.varint(ids.len() as i32);
+            for id in ids {
+                w.varint(id);
+            }
+        }
+        let out = translate_update_tags_767_to_777(&w.data, &remap, &reg).unwrap();
+        let parsed = read_all_tags(&out);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].1[0].1, vec![1]); // stone kept; 500 & 501 dropped
+        assert_eq!(parsed[1].1[0].1, vec![1]); // water kept; 70 dropped
+        assert_eq!(parsed[2].1[0].1, vec![0]); // speed kept; 80 dropped
+        assert!(parsed[3].1[0].1.is_empty()); // 90 dropped
     }
 }

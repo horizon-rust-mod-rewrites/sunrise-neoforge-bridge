@@ -10,6 +10,7 @@ pub mod gameplay;
 pub mod handshake;
 pub mod hud;
 pub mod item;
+pub mod item_hash;
 pub mod login;
 pub mod particle;
 pub mod play;
@@ -171,6 +172,12 @@ pub struct ConnectionTranslator {
     pub containers: containers::ContainerShadowCache,
     /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
     pub entities: std::collections::HashMap<i32, i32>,
+    /// Tracked entity IDs spawned via placeholder/modded entity remapping (metadata sanitized).
+    pub placeholder_entities: std::collections::HashSet<i32>,
+    /// Negotiated `sunrise:menu_extra` revision (`0` if unnegotiated or unsupported).
+    pub menu_extra_revision: u8,
+    /// Recently observed block positions -> `767` block state IDs for `PICK_ITEM_FROM_BLOCK`.
+    pub recent_blocks: std::collections::HashMap<i64, u32>,
     /// Running chat global index counter incremented for each `PLAYER_CHAT` S->C packet.
     pub chat_global_index: i32,
 }
@@ -206,6 +213,9 @@ impl ConnectionTranslator {
             recipe_book: gameplay::RecipeBookTracker::new(),
             containers: containers::ContainerShadowCache::new(),
             entities: std::collections::HashMap::new(),
+            placeholder_entities: std::collections::HashSet::new(),
+            menu_extra_revision: 0,
+            recent_blocks: std::collections::HashMap::new(),
             chat_global_index: 0,
         }
     }
@@ -220,6 +230,8 @@ impl ConnectionTranslator {
     /// Clear per-dimension entity and riding/shift tracking state (e.g. on Login and Respawn).
     pub fn reset_dimension_state(&mut self) {
         self.entities.clear();
+        self.placeholder_entities.clear();
+        self.recent_blocks.clear();
         self.containers.clear();
         self.in_vehicle = false;
         self.vehicle_entity_id = None;
@@ -240,17 +252,26 @@ impl ConnectionTranslator {
             }
             ProtocolState::Status => TranslationActions::forward_one(packet_id, payload.to_vec()),
             ProtocolState::Login => login::translate_c2s(packet_id, payload, &mut self.session)?,
-            ProtocolState::Configuration => {
-                configuration::translate_c2s(packet_id, payload, &mut self.sunrise_payloads)?
-            }
+            ProtocolState::Configuration => configuration::translate_c2s(
+                packet_id,
+                payload,
+                &mut self.sunrise_payloads,
+                &mut self.menu_extra_revision,
+            )?,
             ProtocolState::Play => {
-                let mut actions = play::translate_c2s(self, packet_id, payload)?;
-                for (id, payload) in &mut actions.forward {
-                    if let Some(new) = registry.filter_serverbound_play(*id, &self.session, payload)
+                let mut actions = play::translate_c2s(self, packet_id, payload, registry)?;
+                let mut filtered_forward = Vec::with_capacity(actions.forward.len());
+                for (id, payload) in actions.forward {
+                    if let Some(res) =
+                        registry.filter_serverbound_play_packets(id, &self.session, &payload)
                     {
-                        *payload = new;
+                        filtered_forward.extend(res.packets);
+                        actions.reply_to_sender.extend(res.replies);
+                    } else {
+                        filtered_forward.push((id, payload));
                     }
                 }
+                actions.forward = filtered_forward;
                 actions
             }
         };
@@ -263,9 +284,13 @@ impl ConnectionTranslator {
                         self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
                             pending_finish: None,
                         };
+                        self.menu_extra_revision = 0;
                         actions
                             .reply_to_sender
                             .push(configuration::encode_sunrise_payloads_query());
+                        actions
+                            .reply_to_sender
+                            .push(configuration::encode_menu_extra_query());
                     }
                 }
                 (_, ProtocolState::Configuration) => {
@@ -273,9 +298,13 @@ impl ConnectionTranslator {
                     self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
                         pending_finish: None,
                     };
+                    self.menu_extra_revision = 0;
                     actions
                         .reply_to_sender
                         .push(configuration::encode_sunrise_payloads_query());
+                    actions
+                        .reply_to_sender
+                        .push(configuration::encode_menu_extra_query());
                     self.c2s_state = ProtocolState::Configuration;
                     self.s2c_state = ProtocolState::Configuration;
                 }
@@ -321,13 +350,21 @@ impl ConnectionTranslator {
                 (ProtocolState::Play, ProtocolState::Configuration) => {
                     // Keep c2s_state == Play so in-flight C2S Play packets still route to play::translate_c2s.
                     self.s2c_state = ProtocolState::Configuration;
+                    self.reset_dimension_state();
+                    self.remap.clear();
+                    self.dimension_types.clear();
+                    self.menu_extra_revision = 0;
                     self.negotiator.reset_split();
                     self.sunrise_payloads = configuration::SunrisePayloadState::AwaitingOffer {
                         pending_finish: None,
                     };
+                    registry.fire_on_start_configuration(&self.session);
                     actions
                         .forward
                         .push(configuration::encode_sunrise_payloads_query());
+                    actions
+                        .forward
+                        .push(configuration::encode_menu_extra_query());
                 }
                 _ => {
                     self.s2c_state = next;

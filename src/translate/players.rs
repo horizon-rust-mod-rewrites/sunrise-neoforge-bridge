@@ -210,9 +210,12 @@ fn translate_chat_type_bound_767_to_777(r: &mut Reader<'_>, w: &mut Writer) -> W
     // Holder<ChatType> (yv$17): 0 = inline ChatType (chat + narration), id > 0 = registry id + 1.
     match r.varint()? {
         0 => {
-            w.varint(0);
-            translate_chat_type_decoration_767_to_777(r, w)?; // chat
-            translate_chat_type_decoration_767_to_777(r, w)?; // narration
+            // Sunrise 777's `HolderId` rejects inline chat types (`0`). Consume and validate
+            // both inline decorations, then map to vanilla `minecraft:chat` (`0 + 1`).
+            let mut discard = Writer::new();
+            translate_chat_type_decoration_767_to_777(r, &mut discard)?; // chat
+            translate_chat_type_decoration_767_to_777(r, &mut discard)?; // narration
+            w.varint(1);
         }
         id if id > 0 => w.varint(id),
         _ => return Err(WireError::LimitExceeded("negative chat type holder id")),
@@ -351,6 +354,7 @@ mod tests {
         write_nbt_value(w, &legacy_decoration_style(narration_url));
     }
 
+    #[allow(dead_code)]
     fn assert_inline_chat_type(r: &mut Reader<'_>, chat_url: &str, narration_url: &str) {
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.string(MAX_DECORATION_KEY_LEN).unwrap(), "chat.type.custom");
@@ -643,7 +647,7 @@ mod tests {
             assert_eq!(r.varint().unwrap(), 0);
             assert!(!r.bool().unwrap());
             assert_eq!(r.varint().unwrap(), filter_kind);
-            assert_inline_chat_type(&mut r, "https://chat.example", "https://narr.example");
+            assert_eq!(r.varint().unwrap(), 1);
             assert_eq!(
                 read_nbt_value(&mut r).unwrap(),
                 expected_hover_component("Alice", "info")
@@ -694,7 +698,7 @@ mod tests {
             read_nbt_value(&mut r).unwrap(),
             expected_hover_component("notice", "details")
         );
-        assert_inline_chat_type(&mut r, "https://a.example", "https://b.example");
+        assert_eq!(r.varint().unwrap(), 1);
         assert_eq!(read_nbt_value(&mut r).unwrap(), s("Server"));
         assert!(!r.bool().unwrap());
         assert_eq!(r.remaining(), 0);

@@ -10,10 +10,21 @@ use crate::wire::{read_nbt_value, write_nbt_text, NbtValue, Reader, WireResult, 
 /// Channel used by Sunrise 26.3 for configuration-phase payload manifest negotiation.
 pub const SUNRISE_PAYLOADS_CHANNEL: &str = "sunrise:payloads";
 
+/// Channel used by Sunrise 26.3 for menu-extra revision negotiation (`crates/sunrise-protocol/src/menu_extra.rs`).
+pub const SUNRISE_MENU_EXTRA_CHANNEL: &str = "sunrise:menu_extra";
+/// Play-phase channel for full-width `i32` blockless menu data updates (`DataSlot`).
+pub const SUNRISE_MENU_DATA_CHANNEL: &str = "sunrise:menu_data";
+/// Minimum `sunrise:menu_extra` revision supporting `DATA_CHANNEL`.
+pub const SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION: u8 = 2;
+/// Latest supported `sunrise:menu_extra` revision in Sunrise `814d486`.
+pub const SUNRISE_MENU_EXTRA_REVISION: u8 = 3;
+
 /// Global raw transport revision for `sunrise:payloads` (`payload_negotiation::RAW_PROTOCOL`).
 const SUNRISE_RAW_PROTOCOL: u8 = 1;
 const SUNRISE_CONTROL_QUERY: u8 = 0;
 const SUNRISE_CONTROL_OFFER: u8 = 1;
+const SUNRISE_MENU_EXTRA_QUERY: u8 = 0;
+const SUNRISE_MENU_EXTRA_ANSWER: u8 = 1;
 
 /// Tracks local mirroring of Sunrise's `sunrise:payloads` Configuration negotiation so
 /// upstream `FinishConfiguration` is never delivered before the echoed `Offer`.
@@ -91,6 +102,7 @@ pub fn translate_c2s(
     packet_id: i32,
     payload: &[u8],
     sunrise_payloads: &mut SunrisePayloadState,
+    menu_extra_revision: &mut u8,
 ) -> WireResult<TranslationActions> {
     match packet_id {
         c2s::CLIENT_INFORMATION => {
@@ -105,6 +117,16 @@ pub fn translate_c2s(
             let channel = r.string(32767)?;
             if channel == SUNRISE_PAYLOADS_CHANNEL {
                 return Ok(handle_c2s_sunrise_payloads(r.rest(), sunrise_payloads));
+            }
+            if channel == SUNRISE_MENU_EXTRA_CHANNEL {
+                let data = r.rest();
+                if data.len() == 2
+                    && data[0] == SUNRISE_MENU_EXTRA_ANSWER
+                    && (1..=SUNRISE_MENU_EXTRA_REVISION).contains(&data[1])
+                {
+                    *menu_extra_revision = data[1];
+                }
+                return Ok(TranslationActions::drop_packet());
             }
             Ok(TranslationActions::forward_one(packet_id, payload.to_vec()))
         }
@@ -143,6 +165,47 @@ pub fn encode_sunrise_payloads_query() -> (i32, Vec<u8>) {
         SUNRISE_PAYLOADS_CHANNEL,
         &[SUNRISE_CONTROL_QUERY, SUNRISE_RAW_PROTOCOL],
     )
+}
+
+/// Encode a server-initiated `sunrise:menu_extra` revision query (`[0x00, 0x03]`).
+pub fn encode_menu_extra_query() -> (i32, Vec<u8>) {
+    encode_s2c_custom_payload(
+        SUNRISE_MENU_EXTRA_CHANNEL,
+        &[SUNRISE_MENU_EXTRA_QUERY, SUNRISE_MENU_EXTRA_REVISION],
+    )
+}
+
+/// Translate `RESOURCE_PACK_PUSH` (`767 -> 777`, shared layout between Configuration and Play),
+/// rewriting the optional `prompt` text component for Sunrise `TrustedComponent` validation.
+pub fn translate_resource_pack_push_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::with_capacity(payload.len() + 16);
+    w.uuid(r.uuid()?);
+    w.string(&r.string(32767)?); // url
+    w.string(&r.string(40)?); // sha1 hash
+    w.bool(r.bool()?); // required
+    crate::translate::text::translate_optional_text_component_767_to_777(&mut r, &mut w)?;
+    Ok(w.data)
+}
+
+/// Translate `SERVER_LINKS` (`767 -> 777`, shared layout between Configuration and Play),
+/// rewriting custom link label text components for Sunrise `TrustedComponent` validation.
+pub fn translate_server_links_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let count = r.count(r.remaining())?;
+    let mut w = Writer::with_capacity(payload.len() + 16);
+    w.varint(count as i32);
+    for _ in 0..count {
+        let is_known = r.bool()?;
+        w.bool(is_known);
+        if is_known {
+            w.varint(r.varint()?);
+        } else {
+            crate::translate::text::translate_text_component_767_to_777(&mut r, &mut w)?;
+        }
+        w.string(&r.string(32767)?); // url
+    }
+    Ok(w.data)
 }
 
 fn handle_c2s_sunrise_payloads(
@@ -316,6 +379,9 @@ pub fn translate_s2c(
         s2c_767::REGISTRY_DATA => {
             let biome_global_bits = parse_biome_global_bits(payload);
             let dimension_types = parse_dimension_types(payload);
+            if let Some((reg_id, entries)) = parse_synced_registry_entries(payload) {
+                remap.record_synced_registry(&reg_id, entries);
+            }
             let translated = translate_registry_data_767_to_777(payload)?;
             Ok(TranslationActions {
                 forward: vec![(s2c_777::REGISTRY_DATA, translated)],
@@ -328,10 +394,13 @@ pub fn translate_s2c(
             s2c_777::RESOURCE_PACK_POP,
             payload.to_vec(),
         )),
-        s2c_767::RESOURCE_PACK_PUSH => Ok(TranslationActions::forward_one(
-            s2c_777::RESOURCE_PACK_PUSH,
-            payload.to_vec(),
-        )),
+        s2c_767::RESOURCE_PACK_PUSH => {
+            let translated = translate_resource_pack_push_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::RESOURCE_PACK_PUSH,
+                translated,
+            ))
+        }
         s2c_767::STORE_COOKIE => Ok(TranslationActions::forward_one(
             s2c_777::STORE_COOKIE,
             payload.to_vec(),
@@ -360,16 +429,42 @@ pub fn translate_s2c(
             s2c_777::CUSTOM_REPORT_DETAILS,
             payload.to_vec(),
         )),
-        s2c_767::SERVER_LINKS => Ok(TranslationActions::forward_one(
-            s2c_777::SERVER_LINKS,
-            payload.to_vec(),
-        )),
+        s2c_767::SERVER_LINKS => {
+            let translated = translate_server_links_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::SERVER_LINKS,
+                translated,
+            ))
+        }
         _ => Ok(TranslationActions::drop_packet()),
     }
 }
 
 /// Derive Minecraft's direct biome palette bit width (`ceil(log2(entry_count))`, minimum 1)
 /// from a `minecraft:worldgen/biome` `RegistryData` payload.
+fn parse_synced_registry_entries(payload: &[u8]) -> Option<(String, Vec<String>)> {
+    let mut r = Reader::new(payload);
+    let registry_id = r.string(32767).ok()?;
+    let normalized = registry_id.strip_prefix("minecraft:").unwrap_or(&registry_id);
+    if !matches!(
+        normalized,
+        "painting_variant" | "wolf_variant" | "cat_variant" | "frog_variant" | "enchantment"
+    ) {
+        return None;
+    }
+    let entry_count = r.count(65536).ok()?;
+    let mut entries = Vec::with_capacity(entry_count.min(256));
+    for _ in 0..entry_count {
+        let entry_id = r.string(32767).ok()?;
+        let has_data = r.bool().ok()?;
+        if has_data {
+            let _ = read_nbt_value(&mut r).ok()?;
+        }
+        entries.push(entry_id);
+    }
+    Some((registry_id, entries))
+}
+
 fn parse_biome_global_bits(payload: &[u8]) -> Option<u8> {
     let mut r = Reader::new(payload);
     let registry_id = r.string(256).ok()?;
@@ -570,7 +665,7 @@ mod tests {
         w.varint(2); // 777-only particle_status
 
         let mut sunrise_payloads = SunrisePayloadState::Idle;
-        let actions = translate_c2s(c2s::CLIENT_INFORMATION, &w.data, &mut sunrise_payloads).unwrap();
+        let actions = translate_c2s(c2s::CLIENT_INFORMATION, &w.data, &mut sunrise_payloads, &mut 0u8).unwrap();
         let mut r = Reader::new(&actions.forward[0].1);
         assert_eq!(r.string(16).unwrap(), "en_us");
         assert_eq!(r.i8().unwrap(), 12);
@@ -611,10 +706,11 @@ mod tests {
         let mut neg = NeoForgeNegotiator::new();
         let mut remap = RemapTable::new();
         let mut state = SunrisePayloadState::Idle;
+        let mut menu_rev = 0u8;
 
         // 1. Client sends Control::Query ([0x00, 0x01]) on sunrise:payloads.
         let query_pkt = make_custom_payload(SUNRISE_PAYLOADS_CHANNEL, &[0x00, 0x01]);
-        let q_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &query_pkt, &mut state).unwrap();
+        let q_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &query_pkt, &mut state, &mut menu_rev).unwrap();
         assert!(q_actions.forward.is_empty(), "must not forward sunrise:payloads to NeoForge");
         assert_eq!(q_actions.reply_to_sender.len(), 1);
         assert_eq!(q_actions.reply_to_sender[0].0, s2c_777::CUSTOM_PAYLOAD);
@@ -645,7 +741,7 @@ mod tests {
         // 3. Client sends Control::Offer(local_manifest); proxy echoes exact bytes then releases FinishConfiguration.
         let offer_body = make_sunrise_offer_body();
         let offer_pkt = make_custom_payload(SUNRISE_PAYLOADS_CHANNEL, &offer_body);
-        let o_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &offer_pkt, &mut state).unwrap();
+        let o_actions = translate_c2s(c2s::CUSTOM_PAYLOAD, &offer_pkt, &mut state, &mut menu_rev).unwrap();
         assert!(o_actions.forward.is_empty());
         assert_eq!(state, SunrisePayloadState::Completed);
         assert_eq!(o_actions.reply_to_sender.len(), 2);
@@ -980,5 +1076,113 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn rewrites_legacy_text_in_config_resource_pack_push_and_server_links() {
+        use crate::translate::{ConnectionTranslator, UpstreamTarget};
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Configuration);
+
+        let mut prompt = BTreeMap::new();
+        prompt.insert("text".to_owned(), NbtValue::String("Pack".to_owned()));
+        let mut click = BTreeMap::new();
+        click.insert("action".to_owned(), NbtValue::String("open_url".to_owned()));
+        click.insert("value".to_owned(), NbtValue::String("https://example.org".to_owned()));
+        prompt.insert("clickEvent".to_owned(), NbtValue::Compound(click.clone()));
+
+        let mut push = Writer::new();
+        push.uuid(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10);
+        push.string("https://example.org/pack.zip");
+        push.string("abc");
+        push.bool(true);
+        push.bool(true);
+        write_nbt_value(&mut push, &NbtValue::Compound(prompt));
+
+        let push_act = ctx
+            .translate_s2c(s2c_767::RESOURCE_PACK_PUSH, &push.data, &reg)
+            .unwrap();
+        assert_eq!(push_act.forward.len(), 1);
+        assert_eq!(push_act.forward[0].0, s2c_777::RESOURCE_PACK_PUSH);
+        let mut pr = Reader::new(&push_act.forward[0].1);
+        let _ = pr.uuid().unwrap();
+        assert_eq!(pr.string(256).unwrap(), "https://example.org/pack.zip");
+        assert_eq!(pr.string(40).unwrap(), "abc");
+        assert!(pr.bool().unwrap());
+        assert!(pr.bool().unwrap());
+        let NbtValue::Compound(pm) = read_nbt_value(&mut pr).unwrap() else {
+            panic!("expected prompt compound");
+        };
+        assert!(!pm.contains_key("clickEvent"));
+        assert!(pm.contains_key("click_event"));
+
+        let mut label = BTreeMap::new();
+        label.insert("text".to_owned(), NbtValue::String("Wiki".to_owned()));
+        label.insert("clickEvent".to_owned(), NbtValue::Compound(click));
+        let mut links = Writer::new();
+        links.varint(2);
+        links.bool(true); // builtin link
+        links.varint(0);
+        links.string("https://bugs.example.org");
+        links.bool(false); // custom link
+        write_nbt_value(&mut links, &NbtValue::Compound(label));
+        links.string("https://wiki.example.org");
+
+        let links_act = ctx
+            .translate_s2c(s2c_767::SERVER_LINKS, &links.data, &reg)
+            .unwrap();
+        assert_eq!(links_act.forward.len(), 1);
+        assert_eq!(links_act.forward[0].0, s2c_777::SERVER_LINKS);
+        let mut lr = Reader::new(&links_act.forward[0].1);
+        assert_eq!(lr.varint().unwrap(), 2);
+        assert!(lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 0);
+        assert_eq!(lr.string(256).unwrap(), "https://bugs.example.org");
+        assert!(!lr.bool().unwrap());
+        let NbtValue::Compound(lm) = read_nbt_value(&mut lr).unwrap() else {
+            panic!("expected label compound");
+        };
+        assert!(!lm.contains_key("clickEvent"));
+        assert!(lm.contains_key("click_event"));
+        assert_eq!(lr.string(256).unwrap(), "https://wiki.example.org");
+        assert_eq!(lr.remaining(), 0);
+    }
+
+    #[test]
+    fn records_synced_registries_and_negotiates_menu_extra_revision() {
+        use crate::translate::{ConnectionTranslator, UpstreamTarget};
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+            host: "127.0.0.1".into(),
+            port: 25565,
+        });
+        ctx.set_state(ProtocolState::Configuration);
+
+        let mut synced = Writer::new();
+        synced.string("minecraft:painting_variant");
+        synced.varint(2);
+        synced.string("minecraft:kebab");
+        synced.bool(false);
+        synced.string("mod:custom_art");
+        synced.bool(false);
+        let _ = ctx
+            .translate_s2c(s2c_767::REGISTRY_DATA, &synced.data, &reg)
+            .unwrap();
+        assert_eq!(ctx.remap.remap_painting_variant_holder(2), Some(2));
+        assert_eq!(ctx.remap.remap_painting_variant_holder(3), None);
+
+        // Client answers sunrise:menu_extra with revision 2 -> stored and dropped.
+        let mut ans = Writer::new();
+        ans.string(SUNRISE_MENU_EXTRA_CHANNEL);
+        ans.bytes(&[SUNRISE_MENU_EXTRA_ANSWER, 2]);
+        let act = ctx
+            .translate_c2s(c2s::CUSTOM_PAYLOAD, &ans.data, &reg)
+            .unwrap();
+        assert!(act.forward.is_empty());
+        assert_eq!(ctx.menu_extra_revision, 2);
     }
 }

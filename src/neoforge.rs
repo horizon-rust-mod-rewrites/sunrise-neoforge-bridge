@@ -401,8 +401,8 @@ pub fn decode_common_register(bytes: &[u8]) -> WireResult<(i32, String, Vec<Stri
     let mut r = Reader::new(bytes);
     let version = r.varint()?;
     let phase = r.string(256)?;
-    let count = r.count(1024)?;
-    let mut channels = Vec::with_capacity(count);
+    let count = r.count(8192)?;
+    let mut channels = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         channels.push(r.string(256)?);
     }
@@ -506,6 +506,34 @@ pub fn parse_frozen_registry_snapshot(
                 remap.record_block_entity_type(numeric_id, entry_name);
             }
             "minecraft:potion" => remap.record_potion(numeric_id, entry_name),
+            "minecraft:data_component_type" => {
+                remap.record_data_component_type(numeric_id, entry_name);
+            }
+            "minecraft:command_argument_type" => {
+                remap.record_command_argument_type(numeric_id, entry_name);
+            }
+            "minecraft:villager_type" => remap.record_villager_type(numeric_id, entry_name),
+            "minecraft:villager_profession" => {
+                remap.record_villager_profession(numeric_id, entry_name);
+            }
+            "minecraft:wolf_variant" => remap.record_wolf_variant(numeric_id, entry_name),
+            "minecraft:painting_variant" => remap.record_painting_variant(numeric_id, entry_name),
+            "minecraft:cat_variant" => remap.record_cat_variant(numeric_id, entry_name),
+            "minecraft:frog_variant" => remap.record_frog_variant(numeric_id, entry_name),
+            "minecraft:enchantment" => remap.record_enchantment(numeric_id, entry_name),
+            "minecraft:entity_data_serializer" => {
+                remap.record_entity_data_serializer(numeric_id, entry_name);
+            }
+            "minecraft:consume_effect_type" => {
+                remap.record_consume_effect_type(numeric_id, entry_name);
+            }
+            "minecraft:stat_type" => remap.record_stat_type(numeric_id, entry_name),
+            "minecraft:recipe_serializer" => {
+                remap.record_recipe_serializer(numeric_id, entry_name);
+            }
+            "minecraft:recipe_type" => remap.record_recipe_type(numeric_id, entry_name),
+            "minecraft:game_event" => remap.record_game_event(numeric_id, entry_name),
+            "minecraft:world_event" => remap.record_world_event(numeric_id, entry_name),
             _ => {}
         }
     }
@@ -743,14 +771,85 @@ mod tests {
         parse_frozen_registry_snapshot(&write_single("minecraft:block_entity_type", 90, "minecraft:bed"), &mut remap, &reg).unwrap();
         parse_frozen_registry_snapshot(&write_single("minecraft:potion", 100, "minecraft:healing"), &mut remap, &reg).unwrap();
 
-        assert_eq!(remap.remap_fluid(10), 4);
-        assert_eq!(remap.remap_mob_effect(40), 18);
-        assert_eq!(remap.remap_attribute(50), 23);
-        assert_eq!(remap.remap_menu(60), 14);
-        assert_eq!(remap.remap_particle(70), 39);
+        assert_eq!(remap.remap_fluid(10), Some(4));
+        assert_eq!(remap.remap_mob_effect(40), Some(18));
+        assert_eq!(remap.remap_attribute(50), Some(23));
+        assert_eq!(remap.remap_menu(60), Some(14));
+        assert_eq!(remap.remap_particle(70), Some(39));
         assert_eq!(remap.remap_sound(80), None);
         assert_eq!(remap.sound_resource_name(80).as_deref(), Some("create:steam"));
         assert_eq!(remap.remap_block_entity_type(90), None);
-        assert_eq!(remap.remap_potion(100), 24);
+        assert_eq!(remap.remap_potion(100), Some(24));
+    }
+
+    #[test]
+    fn decode_common_register_accepts_1500_channels() {
+        let mut w = Writer::new();
+        w.varint(1); // version
+        w.string("PLAY"); // phase
+        w.varint(1500);
+        for i in 0..1500 {
+            w.string(&format!("modx:ch_{i}"));
+        }
+        let (version, phase, channels) = decode_common_register(&w.data).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(phase, "PLAY");
+        assert_eq!(channels.len(), 1500);
+        assert_eq!(channels[0], "modx:ch_0");
+        assert_eq!(channels[1499], "modx:ch_1499");
+    }
+
+    #[test]
+    fn parses_all_sixteen_additional_frozen_registries() {
+        let mut remap = RemapTable::new();
+        let reg = BridgeRegistry::new();
+        let write_single = |registry: &str, id: i32, name: &str| {
+            let mut w = Writer::new();
+            w.string(registry);
+            w.varint(1);
+            w.varint(id);
+            w.string(name);
+            w.varint(0);
+            w.data
+        };
+        let entries = [
+            ("minecraft:block_entity_type", 90, "minecraft:piston"),
+            ("minecraft:potion", 100, "minecraft:healing"),
+            ("minecraft:data_component_type", 110, "minecraft:damage"),
+            ("minecraft:command_argument_type", 120, "minecraft:color"),
+            ("minecraft:villager_type", 130, "minecraft:plains"),
+            ("minecraft:villager_profession", 140, "minecraft:farmer"),
+            ("minecraft:wolf_variant", 2, "minecraft:pale"),
+            ("minecraft:painting_variant", 3, "minecraft:kebab"),
+            ("minecraft:cat_variant", 4, "minecraft:siamese"),
+            ("minecraft:frog_variant", 5, "minecraft:cold"),
+            ("minecraft:enchantment", 6, "minecraft:sharpness"),
+            ("minecraft:entity_data_serializer", 7, "mymod:vec"),
+            ("minecraft:consume_effect_type", 8, "mymod:heal"),
+            ("minecraft:stat_type", 9, "minecraft:mined"),
+            ("minecraft:recipe_serializer", 10, "mymod:press"),
+            ("minecraft:recipe_type", 11, "mymod:pressing"),
+            ("minecraft:game_event", 12, "mymod:pulse"),
+            ("minecraft:world_event", 13, "mymod:boom"),
+        ];
+        for (registry, id, name) in entries {
+            parse_frozen_registry_snapshot(&write_single(registry, id, name), &mut remap, &reg)
+                .unwrap();
+        }
+        assert_eq!(remap.remap_block_entity_type(90), Some(11));
+        assert_eq!(remap.remap_potion(100), Some(24));
+        assert_eq!(
+            remap.data_component_type_name(110).as_deref(),
+            Some("minecraft:damage")
+        );
+        assert_eq!(remap.remap_command_arg(120), Some(16));
+        assert_eq!(remap.remap_villager_type(130), Some(2));
+        assert_eq!(remap.remap_villager_profession(140), Some(5));
+        assert_eq!(remap.remap_wolf_variant(2), Some(3)); // pale -> 777 id 3
+        assert_eq!(remap.remap_painting_variant_holder(4), Some(4)); // id 3 -> holder 4
+        assert_eq!(remap.remap_cat_variant(4), Some(8)); // siamese -> 777 id 8
+        assert_eq!(remap.remap_frog_variant(5), Some(0)); // cold -> 777 id 0
+        assert_eq!(remap.enchantment_name(6), Some("minecraft:sharpness"));
+        assert_eq!(remap.entity_data_serializer_name(7), Some("mymod:vec"));
     }
 }

@@ -147,7 +147,10 @@ pub fn map_vanilla_block_state_767_to_777(state_id: u32) -> Option<u32> {
 #[inline]
 pub fn map_vanilla_item_767_to_777(item_id: i32) -> Option<i32> {
     let id = u32::try_from(item_id).ok()?;
-    lookup_run(ITEM_RUNS_767_TO_777, id).map(|mapped| mapped as i32)
+    let mapped = lookup_run(ITEM_RUNS_767_TO_777, id)? as i32;
+    Some(crate::vanilla_registries::runtime_remap_static_777(
+        "item", mapped,
+    ))
 }
 
 /// Translate a vanilla 1.21.1 (`767`) entity type ID to its Sunrise 26.3 (`777`) entity type ID.
@@ -155,7 +158,11 @@ pub fn map_vanilla_item_767_to_777(item_id: i32) -> Option<i32> {
 #[inline]
 pub fn map_vanilla_entity_767_to_777(entity_type_id: i32) -> Option<i32> {
     let id = u32::try_from(entity_type_id).ok()?;
-    lookup_run(ENTITY_RUNS_767_TO_777, id).map(|mapped| mapped as i32)
+    let mapped = lookup_run(ENTITY_RUNS_767_TO_777, id)? as i32;
+    Some(crate::vanilla_registries::runtime_remap_static_777(
+        "entity_type",
+        mapped,
+    ))
 }
 
 #[cfg(test)]

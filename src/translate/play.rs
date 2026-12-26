@@ -2,10 +2,15 @@
 //! dispatch via [`crate::api`], and modded block/item/entity remapping through
 //! [`crate::remap::RemapTable`].
 
-use crate::api::{BridgeRegistry, PayloadAction, PayloadReply};
+use crate::api::{BridgeRegistry, EntityInteractMode, PayloadAction, PayloadReply};
+use crate::diag;
 use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
-use crate::translate::configuration::translate_client_information_777_to_767;
+use crate::translate::configuration::{
+    translate_client_information_777_to_767, translate_resource_pack_push_767_to_777,
+    translate_server_links_767_to_777, SUNRISE_MENU_DATA_CHANNEL,
+    SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION,
+};
 use crate::translate::{
     audio_fx, block_entities, containers, entity_data, gameplay, hud, particle, players, tags,
     ConnectionTranslator, DimensionInfo, ProtocolState, TranslationActions,
@@ -58,6 +63,8 @@ pub mod s2c_767 {
     pub const PLAYER_INFO_UPDATE: i32 = 0x3E;
     pub const PLAYER_POSITION: i32 = 0x40;
     pub const REMOVE_ENTITIES: i32 = 0x42;
+    pub const RESOURCE_PACK_POP: i32 = 0x45;
+    pub const RESOURCE_PACK_PUSH: i32 = 0x46;
     pub const RESPAWN: i32 = 0x47;
     pub const ROTATE_HEAD: i32 = 0x48;
     pub const SECTION_BLOCKS_UPDATE: i32 = 0x49;
@@ -68,6 +75,7 @@ pub mod s2c_767 {
     pub const SET_CHUNK_CACHE_RADIUS: i32 = 0x55;
     pub const SET_DEFAULT_SPAWN_POSITION: i32 = 0x56;
     pub const SET_ENTITY_DATA: i32 = 0x58;
+    pub const SET_ENTITY_LINK: i32 = 0x59;
     pub const SET_ENTITY_MOTION: i32 = 0x5A;
     pub const SET_EQUIPMENT: i32 = 0x5B;
     pub const SET_EXPERIENCE: i32 = 0x5C;
@@ -81,6 +89,7 @@ pub mod s2c_767 {
     pub const TAKE_ITEM_ENTITY: i32 = 0x6F;
     pub const TELEPORT_ENTITY: i32 = 0x70;
     pub const UPDATE_TAGS: i32 = 0x78;
+    pub const SERVER_LINKS: i32 = 0x7B;
 }
 
 /// Sunrise 26.3 (protocol 777) Clientbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
@@ -99,6 +108,7 @@ pub mod s2c_777 {
     pub const CONTAINER_CLOSE: i32 = 17;
     pub const CONTAINER_SET_CONTENT: i32 = 18;
     pub const CONTAINER_SET_DATA: i32 = 19;
+    #[allow(dead_code)]
     pub const CONTAINER_SET_SLOT: i32 = 20;
     pub const CUSTOM_PAYLOAD: i32 = 24;
     pub const DISCONNECT: i32 = 32;
@@ -126,6 +136,8 @@ pub mod s2c_777 {
     pub const PLAYER_INFO_UPDATE: i32 = 71;
     pub const PLAYER_POSITION: i32 = 73;
     pub const REMOVE_ENTITIES: i32 = 78;
+    pub const RESOURCE_PACK_POP: i32 = 81;
+    pub const RESOURCE_PACK_PUSH: i32 = 82;
     pub const RESPAWN: i32 = 84;
     pub const ROTATE_HEAD: i32 = 85;
     pub const SECTION_BLOCKS_UPDATE: i32 = 86;
@@ -133,13 +145,18 @@ pub mod s2c_777 {
     pub const SET_CAMERA: i32 = 95;
     pub const SET_CHUNK_CACHE_CENTER: i32 = 96;
     pub const SET_CHUNK_CACHE_RADIUS: i32 = 97;
+    #[allow(dead_code)]
+    pub const SET_CURSOR_ITEM: i32 = 98;
     pub const SET_DEFAULT_SPAWN_POSITION: i32 = 99;
     pub const SET_ENTITY_DATA: i32 = 101;
+    pub const SET_ENTITY_LINK: i32 = 102;
     pub const SET_ENTITY_MOTION: i32 = 103;
     pub const SET_EQUIPMENT: i32 = 104;
     pub const SET_EXPERIENCE: i32 = 105;
     pub const SET_HEALTH: i32 = 106;
     pub const SET_HELD_SLOT: i32 = 107;
+    #[allow(dead_code)]
+    pub const SET_PLAYER_INVENTORY: i32 = 110;
     pub const SET_SIMULATION_DISTANCE: i32 = 113;
     pub const SET_SUBTITLE_TEXT: i32 = 114;
     pub const SET_TIME: i32 = 115;
@@ -149,6 +166,7 @@ pub mod s2c_777 {
     pub const TAKE_ITEM_ENTITY: i32 = 127;
     pub const TELEPORT_ENTITY: i32 = 128;
     pub const UPDATE_TAGS: i32 = 137;
+    pub const SERVER_LINKS: i32 = 140;
 }
 
 /// Sunrise 26.3 (protocol 777) Serverbound Play packet IDs (`sunrise-protocol/src/ids.rs`).
@@ -180,6 +198,7 @@ pub mod c2s_777 {
     pub const PLAYER_LOADED: i32 = 44;
     pub const PONG: i32 = 45;
     pub const PUNCH: i32 = 46;
+    pub const RESOURCE_PACK: i32 = 50;
     pub const SET_CARRIED_ITEM: i32 = 54;
     pub const USE_ITEM_ON: i32 = 66;
     pub const USE_ITEM: i32 = 67;
@@ -210,6 +229,7 @@ pub mod c2s_767 {
     pub const PLAYER_COMMAND: i32 = 0x25;
     pub const PLAYER_INPUT: i32 = 0x26;
     pub const PONG: i32 = 0x27;
+    pub const RESOURCE_PACK: i32 = 0x2B;
     pub const SET_CARRIED_ITEM: i32 = 0x2F;
     pub const SWING: i32 = 0x36;
     pub const USE_ITEM_ON: i32 = 0x38;
@@ -221,6 +241,7 @@ pub fn translate_c2s(
     ctx: &mut ConnectionTranslator,
     packet_id: i32,
     payload: &[u8],
+    registry: &BridgeRegistry,
 ) -> WireResult<TranslationActions> {
     match packet_id {
         c2s_777::ACCEPT_TELEPORTATION => {
@@ -287,7 +308,11 @@ pub fn translate_c2s(
             ..TranslationActions::default()
         }),
         c2s_777::CONTAINER_CLICK => {
-            let out = containers::translate_container_click_777_to_767(payload, &ctx.containers)?;
+            let out = containers::translate_container_click_777_to_767(
+                payload,
+                &ctx.containers,
+                &ctx.remap,
+            )?;
             Ok(TranslationActions::forward_one(
                 c2s_767::CONTAINER_CLICK,
                 out,
@@ -309,36 +334,50 @@ pub fn translate_c2s(
             payload.to_vec(),
         )),
         c2s_777::INTERACT => {
-            // Sunrise 777 merges INTERACT and INTERACT_AT into (id, hand, location: LpVec3, secondary).
-            // In MC 1.21.1 (767), Entity.interactAt returns PASS for all vanilla entities except
-            // ArmorStand, while mobs/villagers/vehicles handle INTERACT (type 0). Emit INTERACT_AT
-            // (type 2) followed by INTERACT (type 0) so both paths work across vanilla and modded entities.
+            // Resolve single-packet vs dual-packet mode via registered hooks, defaulting to
+            // INTERACT_AT for armor stands and INTERACT for all other entities (#38).
             let mut r = Reader::new(payload);
             let entity_id = r.varint()?;
             let hand = r.varint()?;
             let location = read_lp_vec3(&mut r)?;
             let sneaking = r.bool()?;
 
-            let mut interact_at = Writer::with_capacity(24);
-            interact_at.varint(entity_id);
-            interact_at.varint(2); // INTERACT_AT
-            interact_at.f32(location[0] as f32);
-            interact_at.f32(location[1] as f32);
-            interact_at.f32(location[2] as f32);
-            interact_at.varint(hand);
-            interact_at.bool(sneaking);
+            let entity_type_767 = ctx.entities.get(&entity_id).copied();
+            let resource_id = entity_type_767.and_then(|t| ctx.remap.entity_resource_name(t));
+            let mode = resource_id
+                .as_deref()
+                .and_then(|name| registry.resolve_entity_interact_mode(name))
+                .unwrap_or(
+                    if entity_type_767 == Some(crate::vanilla_registries::ENTITY_767_ARMOR_STAND) {
+                        EntityInteractMode::InteractAt
+                    } else {
+                        EntityInteractMode::Interact
+                    },
+                );
 
-            let mut interact = Writer::with_capacity(12);
-            interact.varint(entity_id);
-            interact.varint(0); // INTERACT
-            interact.varint(hand);
-            interact.bool(sneaking);
+            let mut forward = Vec::with_capacity(2);
+            if matches!(mode, EntityInteractMode::InteractAt | EntityInteractMode::Both) {
+                let mut interact_at = Writer::with_capacity(24);
+                interact_at.varint(entity_id);
+                interact_at.varint(2); // INTERACT_AT
+                interact_at.f32(location[0] as f32);
+                interact_at.f32(location[1] as f32);
+                interact_at.f32(location[2] as f32);
+                interact_at.varint(hand);
+                interact_at.bool(sneaking);
+                forward.push((c2s_767::INTERACT, interact_at.data));
+            }
+            if matches!(mode, EntityInteractMode::Interact | EntityInteractMode::Both) {
+                let mut interact = Writer::with_capacity(12);
+                interact.varint(entity_id);
+                interact.varint(0); // INTERACT
+                interact.varint(hand);
+                interact.bool(sneaking);
+                forward.push((c2s_767::INTERACT, interact.data));
+            }
 
             Ok(TranslationActions {
-                forward: vec![
-                    (c2s_767::INTERACT, interact_at.data),
-                    (c2s_767::INTERACT, interact.data),
-                ],
+                forward,
                 ..TranslationActions::default()
             })
         }
@@ -499,24 +538,48 @@ pub fn translate_c2s(
             }
         }
         gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT => {
-            // `translate_delimited_slot_777_to_767` only performs vanilla reverse mapping, so a
-            // default BridgeRegistry avoids widening `translate_c2s`'s signature.
-            let empty_registry = BridgeRegistry::new();
             let out = gameplay::translate_set_creative_mode_slot_777_to_767(
                 payload,
                 &ctx.remap,
-                &empty_registry,
+                registry,
             )?;
             Ok(TranslationActions::forward_one(
                 gameplay::ids_767::serverbound::SET_CREATIVE_MODE_SLOT,
                 out,
             ))
         }
-        gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK
-        | gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY => {
-            let _ = gameplay::translate_pick_item_unsupported();
-            Ok(TranslationActions::drop_packet())
+        gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK => {
+            match gameplay::translate_pick_item_from_block_777_to_767(
+                payload,
+                &ctx.recent_blocks,
+                &ctx.containers,
+                &ctx.remap,
+            )? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    gameplay::ids_767::serverbound::PICK_ITEM,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
         }
+        gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY => {
+            match gameplay::translate_pick_item_from_entity_777_to_767(
+                payload,
+                &ctx.entities,
+                &ctx.containers,
+                &ctx.remap,
+            )? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    gameplay::ids_767::serverbound::PICK_ITEM,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
+        }
+        c2s_777::RESOURCE_PACK => Ok(TranslationActions::forward_one(
+            c2s_767::RESOURCE_PACK,
+            payload.to_vec(),
+        )),
         gameplay::ids_777::serverbound::SIGN_UPDATE => {
             let out = gameplay::translate_sign_update_777_to_767(payload)?;
             Ok(TranslationActions::forward_one(
@@ -639,8 +702,44 @@ pub fn translate_s2c(
     payload: &[u8],
     registry: &BridgeRegistry,
 ) -> WireResult<TranslationActions> {
-    let filtered = registry.filter_clientbound_play(packet_id, &ctx.session, payload);
-    let payload = filtered.as_deref().unwrap_or(payload);
+    let Some(filtered) = registry.filter_clientbound_play_packets(packet_id, &ctx.session, payload)
+    else {
+        return translate_s2c_unfiltered(ctx, packet_id, payload, registry);
+    };
+    let mut merged = TranslationActions {
+        reply_to_sender: filtered.replies,
+        ..TranslationActions::default()
+    };
+    for (pkt_id, pkt_payload) in filtered.packets {
+        let step = translate_s2c_unfiltered(ctx, pkt_id, &pkt_payload, registry)?;
+        merged.forward.extend(step.forward);
+        merged.reply_to_sender.extend(step.reply_to_sender);
+        if step.set_compression.is_some() {
+            merged.set_compression = step.set_compression;
+        }
+        if step.next_state.is_some() {
+            merged.next_state = step.next_state;
+        }
+        if step.disconnect_reason.is_some() {
+            merged.disconnect_reason = step.disconnect_reason;
+        }
+        merged.probed_channels.extend(step.probed_channels);
+        if step.biome_global_bits.is_some() {
+            merged.biome_global_bits = step.biome_global_bits;
+        }
+        if step.dimension_types.is_some() {
+            merged.dimension_types = step.dimension_types;
+        }
+    }
+    Ok(merged)
+}
+
+fn translate_s2c_unfiltered(
+    ctx: &mut ConnectionTranslator,
+    packet_id: i32,
+    payload: &[u8],
+    registry: &BridgeRegistry,
+) -> WireResult<TranslationActions> {
     match packet_id {
         s2c_767::BUNDLE_DELIMITER => Ok(TranslationActions::forward_one(
             s2c_777::BUNDLE_DELIMITER,
@@ -666,6 +765,7 @@ pub fn translate_s2c(
                 ctx.player_entity_id,
                 crate::vanilla_registries::ENTITY_767_PLAYER,
             );
+            registry.fire_on_respawn(&ctx.session);
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -683,10 +783,19 @@ pub fn translate_s2c(
             ))
         }
         s2c_767::BLOCK_UPDATE => {
+            if let Ok((pos, state_767)) = (|| -> WireResult<(i64, u32)> {
+                let mut r = Reader::new(payload);
+                let pos = r.i64()?;
+                let st = r.varint()?;
+                Ok((pos, st.max(0) as u32))
+            })() {
+                record_recent_block(&mut ctx.recent_blocks, pos, state_767);
+            }
             let out = translate_block_update_767_to_777(payload, &ctx.remap, registry)?;
             Ok(TranslationActions::forward_one(s2c_777::BLOCK_UPDATE, out))
         }
         s2c_767::SECTION_BLOCKS_UPDATE => {
+            record_section_blocks(&mut ctx.recent_blocks, payload);
             let out = translate_section_blocks_update_767_to_777(payload, &ctx.remap, registry)?;
             Ok(TranslationActions::forward_one(
                 s2c_777::SECTION_BLOCKS_UPDATE,
@@ -694,9 +803,14 @@ pub fn translate_s2c(
             ))
         }
         s2c_767::ADD_ENTITY => {
-            let (out, entity_id, entity_type) =
-                translate_add_entity_with_info(payload, &ctx.remap, registry)?;
+            let (out, entity_id, entity_type, is_placeholder) =
+                translate_add_entity_with_info(payload, &ctx.session, &ctx.remap, registry)?;
             ctx.entities.insert(entity_id, entity_type);
+            if is_placeholder {
+                ctx.placeholder_entities.insert(entity_id);
+            } else {
+                ctx.placeholder_entities.remove(&entity_id);
+            }
             Ok(TranslationActions::forward_one(s2c_777::ADD_ENTITY, out))
         }
         s2c_767::CONTAINER_SET_CONTENT => {
@@ -712,16 +826,13 @@ pub fn translate_s2c(
             ))
         }
         s2c_767::CONTAINER_SET_SLOT => {
-            let out = containers::translate_container_set_slot_767_to_777(
+            let (pkt_id_777, out) = containers::translate_container_set_slot_767_to_777(
                 payload,
                 &mut ctx.containers,
                 &ctx.remap,
                 registry,
             )?;
-            Ok(TranslationActions::forward_one(
-                s2c_777::CONTAINER_SET_SLOT,
-                out,
-            ))
+            Ok(TranslationActions::forward_one(pkt_id_777, out))
         }
         s2c_767::CUSTOM_PAYLOAD => {
             let mut r = Reader::new(payload);
@@ -775,7 +886,7 @@ pub fn translate_s2c(
                     handle_neoforge_advanced_open_screen(data, &ctx.remap)
                 }
                 "neoforge:advanced_container_set_data" => {
-                    handle_neoforge_advanced_container_set_data(data)
+                    handle_neoforge_advanced_container_set_data(data, ctx.menu_extra_revision)
                 }
                 "neoforge:advanced_add_entity" => {
                     let _ = decode_neoforge_advanced_add_entity(data);
@@ -981,7 +1092,7 @@ pub fn translate_s2c(
             payload.to_vec(),
         )),
         s2c_767::BLOCK_ENTITY_DATA => {
-            match block_entities::translate_block_entity_data_767_to_777(payload)? {
+            match block_entities::translate_block_entity_data_767_to_777(payload, &ctx.remap)? {
                 Some(out) => Ok(TranslationActions::forward_one(
                     s2c_777::BLOCK_ENTITY_DATA,
                     out,
@@ -990,8 +1101,10 @@ pub fn translate_s2c(
             }
         }
         s2c_767::BLOCK_EVENT => {
-            let out = translate_block_event_767_to_777(payload, &ctx.remap, registry)?;
-            Ok(TranslationActions::forward_one(s2c_777::BLOCK_EVENT, out))
+            match translate_block_event_767_to_777(payload, &ctx.remap, registry)? {
+                Some(out) => Ok(TranslationActions::forward_one(s2c_777::BLOCK_EVENT, out)),
+                None => Ok(TranslationActions::drop_packet()),
+            }
         }
         s2c_767::LEVEL_EVENT => {
             let out = translate_level_event_767_to_777(payload, &ctx.remap, registry)?;
@@ -1028,9 +1141,11 @@ pub fn translate_s2c(
             let mut peek = Reader::new(payload);
             let entity_id = peek.varint()?;
             let entity_type = ctx.entities.get(&entity_id).copied();
-            let out = entity_data::translate_set_entity_data_767_to_777(
+            let is_placeholder = ctx.placeholder_entities.contains(&entity_id);
+            let out = entity_data::translate_set_entity_data_767_to_777_with_placeholder(
                 payload,
                 entity_type,
+                is_placeholder,
                 &ctx.remap,
                 registry,
             )?;
@@ -1039,6 +1154,10 @@ pub fn translate_s2c(
                 out,
             ))
         }
+        s2c_767::SET_ENTITY_LINK => Ok(TranslationActions::forward_one(
+            s2c_777::SET_ENTITY_LINK,
+            payload.to_vec(),
+        )),
         s2c_767::SET_EQUIPMENT => {
             let out =
                 entity_data::translate_set_equipment_767_to_777(payload, &ctx.remap, registry)?;
@@ -1050,11 +1169,31 @@ pub fn translate_s2c(
             for _ in 0..count {
                 let entity_id = r.varint()?;
                 ctx.entities.remove(&entity_id);
+                ctx.placeholder_entities.remove(&entity_id);
+                if ctx.vehicle_entity_id == Some(entity_id) {
+                    ctx.in_vehicle = false;
+                    ctx.vehicle_entity_id = None;
+                }
             }
             Ok(TranslationActions::forward_one(
                 s2c_777::REMOVE_ENTITIES,
                 payload.to_vec(),
             ))
+        }
+        s2c_767::RESOURCE_PACK_POP => Ok(TranslationActions::forward_one(
+            s2c_777::RESOURCE_PACK_POP,
+            payload.to_vec(),
+        )),
+        s2c_767::RESOURCE_PACK_PUSH => {
+            let out = translate_resource_pack_push_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(
+                s2c_777::RESOURCE_PACK_PUSH,
+                out,
+            ))
+        }
+        s2c_767::SERVER_LINKS => {
+            let out = translate_server_links_767_to_777(payload)?;
+            Ok(TranslationActions::forward_one(s2c_777::SERVER_LINKS, out))
         }
         s2c_767::ROTATE_HEAD => Ok(TranslationActions::forward_one(
             s2c_777::ROTATE_HEAD,
@@ -1076,10 +1215,15 @@ pub fn translate_s2c(
             s2c_777::SET_CAMERA,
             payload.to_vec(),
         )),
-        s2c_767::OPEN_SCREEN => {
-            let out = containers::translate_open_screen_767_to_777(payload)?;
-            Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, out))
-        }
+        s2c_767::OPEN_SCREEN => match containers::translate_open_screen_767_to_777(payload, &ctx.remap)? {
+            containers::OpenScreenOutcome::Forward(out) => {
+                Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, out))
+            }
+            containers::OpenScreenOutcome::Unsupported { container_id } => Ok(TranslationActions {
+                reply_to_sender: vec![(c2s_767::CONTAINER_CLOSE, vec![container_id as u8])],
+                ..TranslationActions::default()
+            }),
+        },
         s2c_767::OPEN_SIGN_EDITOR => {
             let mut r = Reader::new(payload);
             let pos = r.i64()?;
@@ -1102,18 +1246,22 @@ pub fn translate_s2c(
             Ok(TranslationActions::forward_one(s2c_777::UPDATE_TAGS, out))
         }
         gameplay::ids_767::clientbound::UPDATE_MOB_EFFECT => {
-            let out = gameplay::translate_update_mob_effect_767_to_777(payload, &ctx.remap)?;
-            Ok(TranslationActions::forward_one(
-                gameplay::ids_777::clientbound::UPDATE_MOB_EFFECT,
-                out,
-            ))
+            match gameplay::translate_update_mob_effect_767_to_777(payload, &ctx.remap)? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    gameplay::ids_777::clientbound::UPDATE_MOB_EFFECT,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
         }
         gameplay::ids_767::clientbound::REMOVE_MOB_EFFECT => {
-            let out = gameplay::translate_remove_mob_effect_767_to_777(payload, &ctx.remap)?;
-            Ok(TranslationActions::forward_one(
-                gameplay::ids_777::clientbound::REMOVE_MOB_EFFECT,
-                out,
-            ))
+            match gameplay::translate_remove_mob_effect_767_to_777(payload, &ctx.remap)? {
+                Some(out) => Ok(TranslationActions::forward_one(
+                    gameplay::ids_777::clientbound::REMOVE_MOB_EFFECT,
+                    out,
+                )),
+                None => Ok(TranslationActions::drop_packet()),
+            }
         }
         gameplay::ids_767::clientbound::UPDATE_ATTRIBUTES => {
             let out = gameplay::translate_update_attributes_767_to_777(payload, &ctx.remap)?;
@@ -1170,7 +1318,7 @@ pub fn translate_s2c(
             ))
         }
         gameplay::ids_767::clientbound::COMMANDS => {
-            let out = gameplay::translate_commands_767_to_777(payload)?;
+            let out = gameplay::translate_commands_767_to_777(payload, &ctx.remap, registry)?;
             Ok(TranslationActions::forward_one(
                 gameplay::ids_777::clientbound::COMMANDS,
                 out,
@@ -1412,28 +1560,61 @@ fn handle_neoforge_advanced_open_screen(
             return Ok(TranslationActions::drop_packet());
         }
     };
-    let mapped_menu = remap.remap_menu(menu_767);
-    if (0..=24).contains(&mapped_menu) {
+    if let Some(mapped_menu) = remap.remap_menu(menu_767).filter(|m| (0..=24).contains(m)) {
         let mut w = Writer::with_capacity(title_bytes.len() + 10);
         w.varint(window_id);
         w.varint(mapped_menu);
         w.bytes(&title_bytes);
         Ok(TranslationActions::forward_one(s2c_777::OPEN_SCREEN, w.data))
     } else {
-        eprintln!(
-            "[nf-bridge] dropping neoforge:advanced_open_screen for non-vanilla menu id {menu_767}"
+        diag::warn_once(
+            "unsupported_menu",
+            &format!("adv_menu_{menu_767}"),
+            &format!(
+                "dropping neoforge:advanced_open_screen for non-vanilla menu id {menu_767} (window {window_id}); sending CONTAINER_CLOSE"
+            ),
         );
-        Ok(TranslationActions::drop_packet())
+        Ok(TranslationActions {
+            reply_to_sender: vec![(c2s_767::CONTAINER_CLOSE, vec![window_id as u8])],
+            ..TranslationActions::default()
+        })
     }
 }
 
 /// Bridge `neoforge:advanced_container_set_data` (`container_id: u8, data_id: i16, value: VarInt`)
-/// to Sunrise `CONTAINER_SET_DATA`, clamping the `i32` value into `i16`.
-fn handle_neoforge_advanced_container_set_data(data: &[u8]) -> WireResult<TranslationActions> {
+/// to Sunrise `sunrise:menu_data` (`DataSlot`) when out of `i16` range and the client negotiated
+/// `menu_extra_revision >= 2`; otherwise emit `CONTAINER_SET_DATA` clamped to `i16`.
+fn handle_neoforge_advanced_container_set_data(
+    data: &[u8],
+    menu_extra_revision: u8,
+) -> WireResult<TranslationActions> {
     let mut r = Reader::new(data);
     let container_id = r.u8()?;
     let data_id = r.i16()?;
     let value = r.varint()?;
+    let out_of_i16 = value < i32::from(i16::MIN) || value > i32::from(i16::MAX);
+    if out_of_i16 && menu_extra_revision >= SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION && data_id >= 0 {
+        let mut body = Writer::with_capacity(11);
+        body.varint(i32::from(container_id));
+        body.u16(data_id as u16);
+        body.i32(value);
+        let mut w = Writer::with_capacity(SUNRISE_MENU_DATA_CHANNEL.len() + body.data.len() + 4);
+        w.string(SUNRISE_MENU_DATA_CHANNEL);
+        w.bytes(&body.data);
+        return Ok(TranslationActions::forward_one(
+            s2c_777::CUSTOM_PAYLOAD,
+            w.data,
+        ));
+    }
+    if out_of_i16 {
+        diag::warn_once(
+            "container_data_clamped",
+            &format!("container_{container_id}_{data_id}"),
+            &format!(
+                "clamping neoforge:advanced_container_set_data value {value} to i16 for container {container_id} slot {data_id} (menu_extra_revision={menu_extra_revision})"
+            ),
+        );
+    }
     let clamped = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     let mut w = Writer::with_capacity(9);
     w.varint(i32::from(container_id));
@@ -1443,6 +1624,46 @@ fn handle_neoforge_advanced_container_set_data(data: &[u8]) -> WireResult<Transl
         s2c_777::CONTAINER_SET_DATA,
         w.data,
     ))
+}
+
+const MAX_RECENT_BLOCKS: usize = 4096;
+
+fn record_recent_block(recent_blocks: &mut std::collections::HashMap<i64, u32>, pos: i64, state_767: u32) {
+    if recent_blocks.len() >= MAX_RECENT_BLOCKS && !recent_blocks.contains_key(&pos) {
+        if let Some(&first_key) = recent_blocks.keys().next() {
+            recent_blocks.remove(&first_key);
+        }
+    }
+    recent_blocks.insert(pos, state_767);
+}
+
+fn record_section_blocks(recent_blocks: &mut std::collections::HashMap<i64, u32>, payload: &[u8]) {
+    let mut r = Reader::new(payload);
+    let Ok(section_pos) = r.i64() else {
+        return;
+    };
+    let Ok(count) = r.count(4096) else {
+        return;
+    };
+    let sec_x = (section_pos >> 42) as i64;
+    let sec_y = (section_pos << 44 >> 44) as i64;
+    let sec_z = (section_pos << 22 >> 42) as i64;
+    for _ in 0..count {
+        let Ok(entry) = r.varlong() else {
+            return;
+        };
+        let entry = entry as u64;
+        let local_pos = entry & 0xFFF;
+        let state = (entry >> 12) as u32;
+        let lx = ((local_pos >> 8) & 0xF) as i64;
+        let lz = ((local_pos >> 4) & 0xF) as i64;
+        let ly = (local_pos & 0xF) as i64;
+        let bx = (sec_x << 4) | lx;
+        let by = (sec_y << 4) | ly;
+        let bz = (sec_z << 4) | lz;
+        let packed = ((bx & 0x3FFFFFF) << 38) | ((bz & 0x3FFFFFF) << 12) | (by & 0xFFF);
+        record_recent_block(recent_blocks, packed, state);
+    }
 }
 
 /// Validate and consume `neoforge:advanced_add_entity` (`entity_id: VarInt, data: ByteArray`).
@@ -1938,14 +2159,17 @@ fn translate_block_event_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
     let pos = r.i64()?;
     let action_id = r.u8()?;
     let action_param = r.u8()?;
     let block_id = r.varint()?;
     let mapped_block = if block_id >= 0 {
-        remap.remap_block_registry(block_id as u32, registry) as i32
+        let Some(mapped) = remap.remap_block_registry_opt(block_id as u32, registry) else {
+            return Ok(None);
+        };
+        mapped as i32
     } else {
         block_id
     };
@@ -1954,7 +2178,7 @@ fn translate_block_event_767_to_777(
     w.u8(action_id);
     w.u8(action_param);
     w.varint(mapped_block);
-    Ok(w.data)
+    Ok(Some(w.data))
 }
 
 /// Translate `LevelEvent` (`767` `0x28` -> `777` `47`), remapping `data` as a block state
@@ -1990,19 +2214,23 @@ pub fn translate_add_entity_767_to_777(
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
-    translate_add_entity_with_info(payload, remap, registry).map(|(out, _, _)| out)
+    let session = crate::api::SessionInfo::new("test:25565", "Tester", [0u8; 16]);
+    translate_add_entity_with_info(payload, &session, remap, registry).map(|(out, _, _, _)| out)
 }
 
 fn translate_add_entity_with_info(
     payload: &[u8],
+    session: &crate::api::SessionInfo,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<(Vec<u8>, i32, i32)> {
+) -> WireResult<(Vec<u8>, i32, i32, bool)> {
     let mut r = Reader::new(payload);
     let entity_id = r.varint()?;
     let uuid = r.uuid()?;
     let entity_type = r.varint()?;
-    let mapped_type = remap.remap_entity(entity_type, registry);
+    let outcome =
+        remap.remap_entity_with_context(entity_type, Some(session), Some(entity_id), registry);
+    let mapped_type = outcome.id_777;
     let x = r.f64()?;
     let y = r.f64()?;
     let z = r.f64()?;
@@ -2033,7 +2261,7 @@ fn translate_add_entity_with_info(
     w.u8(yaw);
     w.u8(head_yaw);
     w.varint(mapped_data);
-    Ok((w.data, entity_id, entity_type))
+    Ok((w.data, entity_id, entity_type, outcome.is_placeholder))
 }
 
 /// Translate `PlayerPosition` (`767 -> 777`: adds explicit delta velocity and puts teleport_id first).
@@ -2203,7 +2431,7 @@ pub fn translate_container_set_slot_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<(i32, Vec<u8>)> {
     let mut cache = containers::ContainerShadowCache::new();
     containers::translate_container_set_slot_767_to_777(payload, &mut cache, remap, registry)
 }
@@ -2266,7 +2494,8 @@ mod tests {
         sw.varint(2_000); // modded item id
         sw.varint(0); // added components
         sw.varint(0); // removed components
-        let sout = translate_container_set_slot_767_to_777(&sw.data, &remap, &reg).unwrap();
+        let (sid, sout) = translate_container_set_slot_767_to_777(&sw.data, &remap, &reg).unwrap();
+        assert_eq!(sid, s2c_777::CONTAINER_SET_SLOT);
         let mut sr = Reader::new(&sout);
         assert_eq!(sr.varint().unwrap(), 0);
         assert_eq!(sr.varint().unwrap(), 1);
@@ -2317,12 +2546,12 @@ mod tests {
         mw.f64(-5.0);
         mw.u8(0x03); // on_ground + horizontal_collision
 
-        let m_act = translate_c2s(&mut ctx, c2s_777::MOVE_PLAYER_POS, &mw.data).unwrap();
+        let m_act = translate_c2s(&mut ctx, c2s_777::MOVE_PLAYER_POS, &mw.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(m_act.forward[0].0, c2s_767::MOVE_PLAYER_POS);
         assert_eq!(m_act.forward[0].1.len(), 25);
         assert_eq!(m_act.forward[0].1[24], 1);
 
-        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, b"hello\x00").unwrap();
+        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, b"hello\x00", &BridgeRegistry::new()).unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, b"hello".to_vec())]);
     }
 
@@ -2663,7 +2892,7 @@ mod tests {
         w.f64(-2.0);
         w.f32(90.0);
         w.f32(0.0);
-        let actions = translate_c2s(&mut ctx, c2s_777::ACCEPT_TELEPORTATION, &w.data).unwrap();
+        let actions = translate_c2s(&mut ctx, c2s_777::ACCEPT_TELEPORTATION, &w.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(actions.forward.len(), 1);
         assert_eq!(actions.forward[0].0, c2s_767::ACCEPT_TELEPORTATION);
         let mut r = Reader::new(&actions.forward[0].1);
@@ -2678,10 +2907,10 @@ mod tests {
             port: 25565,
         });
         let sample = vec![0x05, b'h', b'e', b'l', b'l', b'o', 0xAB];
-        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, &sample).unwrap();
+        let chat = translate_c2s(&mut ctx, c2s_777::CHAT, &sample, &BridgeRegistry::new()).unwrap();
         assert_eq!(chat.forward, vec![(c2s_767::CHAT, sample[..6].to_vec())]);
 
-        let cmd = translate_c2s(&mut ctx, c2s_777::CHAT_COMMAND_SIGNED, &sample).unwrap();
+        let cmd = translate_c2s(&mut ctx, c2s_777::CHAT_COMMAND_SIGNED, &sample, &BridgeRegistry::new()).unwrap();
         assert_eq!(
             cmd.forward,
             vec![(c2s_767::CHAT_COMMAND_SIGNED, sample[..6].to_vec())]
@@ -2704,7 +2933,7 @@ mod tests {
         w.bool(false); // inside
         w.bool(true); // 777-only world_border
         w.varint(7); // sequence
-        let actions = translate_c2s(&mut ctx, c2s_777::USE_ITEM_ON, &w.data).unwrap();
+        let actions = translate_c2s(&mut ctx, c2s_777::USE_ITEM_ON, &w.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(actions.forward[0].0, c2s_767::USE_ITEM_ON);
         let mut r = Reader::new(&actions.forward[0].1);
         assert_eq!(r.varint().unwrap(), 0);
@@ -2730,7 +2959,7 @@ mod tests {
         stop.i64(0);
         stop.u8(1);
         stop.varint(9);
-        let out = translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &stop.data).unwrap();
+        let out = translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &stop.data, &BridgeRegistry::new()).unwrap();
         let mut r = Reader::new(&out.forward[0].1);
         assert_eq!(r.varint().unwrap(), 2);
 
@@ -2739,7 +2968,7 @@ mod tests {
         drop_dir.i64(0);
         drop_dir.u8(1);
         drop_dir.varint(9);
-        assert!(translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &drop_dir.data)
+        assert!(translate_c2s(&mut ctx, c2s_777::PLAYER_ACTION, &drop_dir.data, &BridgeRegistry::new())
             .unwrap()
             .forward
             .is_empty());
@@ -2750,7 +2979,7 @@ mod tests {
             cmd.varint(10);
             cmd.varint(action_777);
             cmd.varint(0);
-            let out = translate_c2s(&mut ctx, c2s_777::PLAYER_COMMAND, &cmd.data).unwrap();
+            let out = translate_c2s(&mut ctx, c2s_777::PLAYER_COMMAND, &cmd.data, &BridgeRegistry::new()).unwrap();
             match expected_767 {
                 Some(exp) => {
                     assert_eq!(out.forward.len(), 1);
@@ -2832,7 +3061,7 @@ mod tests {
         // 1b. C2S CONTAINER_CLOSE (19 -> 0x0F): VarInt(200) -> u8(200)
         let mut cw = Writer::new();
         cw.varint(200);
-        let close_c2s = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &cw.data).unwrap();
+        let close_c2s = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &cw.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(close_c2s.forward, vec![(c2s_767::CONTAINER_CLOSE, vec![200])]);
 
         // 2. S2C CONTAINER_SET_DATA (0x14 -> 19): u8(200), i16, i16 -> VarInt(200), i16, i16
@@ -2911,6 +3140,7 @@ mod tests {
             vec![
                 (s2c_777::START_CONFIGURATION, Vec::new()),
                 encode_sunrise_payloads_query(),
+                crate::translate::configuration::encode_menu_extra_query(),
             ]
         );
         assert_eq!(
@@ -3209,7 +3439,7 @@ mod tests {
         // ATTACK (1 -> 0x16, type=1, sneaking=ctx.last_shift)
         let mut atk = Writer::new();
         atk.varint(55);
-        let atk_act = translate_c2s(&mut ctx, c2s_777::ATTACK, &atk.data).unwrap();
+        let atk_act = translate_c2s(&mut ctx, c2s_777::ATTACK, &atk.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(atk_act.forward.len(), 1);
         assert_eq!(atk_act.forward[0].0, c2s_767::INTERACT);
         let mut r = Reader::new(&atk_act.forward[0].1);
@@ -3218,42 +3448,59 @@ mod tests {
         assert!(r.bool().unwrap()); // sneaking
         assert_eq!(r.remaining(), 0);
 
-        // INTERACT (26 -> 0x16 INTERACT_AT + INTERACT)
+        // INTERACT (26 -> single INTERACT by default for non-armor-stand entities; #38)
+        let test_reg = BridgeRegistry::new();
         let mut inter = Writer::new();
         inter.varint(9); // entity_id
         inter.varint(1); // off-hand
         inter.lp_vec3([0.25, 1.0, -0.5]);
         inter.bool(false); // secondary / sneaking
-        let inter_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter.data).unwrap();
-        assert_eq!(inter_act.forward.len(), 2);
-
+        let inter_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter.data, &test_reg).unwrap();
+        assert_eq!(inter_act.forward.len(), 1);
         assert_eq!(inter_act.forward[0].0, c2s_767::INTERACT);
         let mut r = Reader::new(&inter_act.forward[0].1);
-        assert_eq!(r.varint().unwrap(), 9);
-        assert_eq!(r.varint().unwrap(), 2); // INTERACT_AT
-        assert!((r.f32().unwrap() - 0.25).abs() < 1e-3);
-        assert!((r.f32().unwrap() - 1.0).abs() < 1e-3);
-        assert!((r.f32().unwrap() - (-0.5)).abs() < 1e-3);
-        assert_eq!(r.varint().unwrap(), 1); // hand
-        assert!(!r.bool().unwrap()); // sneaking
-        assert_eq!(r.remaining(), 0);
-
-        assert_eq!(inter_act.forward[1].0, c2s_767::INTERACT);
-        let mut r = Reader::new(&inter_act.forward[1].1);
         assert_eq!(r.varint().unwrap(), 9);
         assert_eq!(r.varint().unwrap(), 0); // INTERACT
         assert_eq!(r.varint().unwrap(), 1); // hand
         assert!(!r.bool().unwrap()); // sneaking
         assert_eq!(r.remaining(), 0);
 
+        // Armor stand emits INTERACT_AT only.
+        ctx.entities.insert(9, crate::vanilla_registries::ENTITY_767_ARMOR_STAND);
+        let stand_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter.data, &test_reg).unwrap();
+        assert_eq!(stand_act.forward.len(), 1);
+        let mut sr = Reader::new(&stand_act.forward[0].1);
+        assert_eq!(sr.varint().unwrap(), 9);
+        assert_eq!(sr.varint().unwrap(), 2); // INTERACT_AT
+        assert!((sr.f32().unwrap() - 0.25).abs() < 1e-3);
+        assert!((sr.f32().unwrap() - 1.0).abs() < 1e-3);
+        assert!((sr.f32().unwrap() - (-0.5)).abs() < 1e-3);
+        assert_eq!(sr.varint().unwrap(), 1); // hand
+        assert!(!sr.bool().unwrap()); // sneaking
+        assert_eq!(sr.remaining(), 0);
+
+        // Registered EntityInteractMode::Both emits INTERACT_AT followed by INTERACT.
+        ctx.entities.insert(9, 124); // zombie
+        let mut both_reg = BridgeRegistry::new();
+        both_reg.register_entity_interact_mode(
+            "minecraft".to_owned(),
+            Arc::new(|_| Some(EntityInteractMode::Both)),
+        );
+        let both_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter.data, &both_reg).unwrap();
+        assert_eq!(both_act.forward.len(), 2);
+        assert_eq!(Reader::new(&both_act.forward[0].1).varint().unwrap(), 9);
+        assert_eq!(Reader::new(&both_act.forward[1].1).varint().unwrap(), 9);
+
         // INTERACT with zero LpVec3 (`[0x00]`)
+        ctx.entities
+            .insert(12, crate::vanilla_registries::ENTITY_767_ARMOR_STAND);
         let mut inter_zero = Writer::new();
         inter_zero.varint(12);
         inter_zero.varint(0);
         inter_zero.lp_vec3([0.0, 0.0, 0.0]);
         inter_zero.bool(true);
-        let iz_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter_zero.data).unwrap();
-        assert_eq!(iz_act.forward.len(), 2);
+        let iz_act = translate_c2s(&mut ctx, c2s_777::INTERACT, &inter_zero.data, &BridgeRegistry::new()).unwrap();
+        assert_eq!(iz_act.forward.len(), 1);
         let mut r = Reader::new(&iz_act.forward[0].1);
         assert_eq!(r.varint().unwrap(), 12);
         assert_eq!(r.varint().unwrap(), 2);
@@ -3264,7 +3511,7 @@ mod tests {
         assert!(r.bool().unwrap());
 
         // PUNCH (46 Empty -> SWING 0x36 hand=0)
-        let punch_act = translate_c2s(&mut ctx, c2s_777::PUNCH, &[]).unwrap();
+        let punch_act = translate_c2s(&mut ctx, c2s_777::PUNCH, &[], &BridgeRegistry::new()).unwrap();
         assert_eq!(punch_act.forward.len(), 1);
         assert_eq!(punch_act.forward[0].0, c2s_767::SWING);
         let mut r = Reader::new(&punch_act.forward[0].1);
@@ -3281,11 +3528,11 @@ mod tests {
         ctx.player_entity_id = 42;
 
         // No shift, not mounted -> empty forward.
-        let idle = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0]).unwrap();
+        let idle = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0], &BridgeRegistry::new()).unwrap();
         assert!(idle.forward.is_empty());
 
         // Press shift (bit 5 = 32) -> emits PLAYER_COMMAND 0 (PRESS_SHIFT_KEY).
-        let press = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32]).unwrap();
+        let press = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32], &BridgeRegistry::new()).unwrap();
         assert_eq!(press.forward.len(), 1);
         assert_eq!(press.forward[0].0, c2s_767::PLAYER_COMMAND);
         let mut r = Reader::new(&press.forward[0].1);
@@ -3295,11 +3542,11 @@ mod tests {
         assert!(ctx.last_shift);
 
         // Hold shift -> no duplicate PLAYER_COMMAND emitted.
-        let hold = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32]).unwrap();
+        let hold = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[32], &BridgeRegistry::new()).unwrap();
         assert!(hold.forward.is_empty());
 
         // Release shift -> emits PLAYER_COMMAND 1 (RELEASE_SHIFT_KEY).
-        let rel = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0]).unwrap();
+        let rel = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[0], &BridgeRegistry::new()).unwrap();
         assert_eq!(rel.forward.len(), 1);
         assert_eq!(rel.forward[0].0, c2s_767::PLAYER_COMMAND);
         let mut r = Reader::new(&rel.forward[0].1);
@@ -3311,7 +3558,7 @@ mod tests {
         // Mounted: fwd(1) + left(4) + jump(16) + shift(32) = 53
         // -> PLAYER_COMMAND PRESS_SHIFT_KEY + steer_vehicle(sideways=+1.0, forward=+1.0, flags=0x03).
         ctx.in_vehicle = true;
-        let steer = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[1 | 4 | 16 | 32]).unwrap();
+        let steer = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[1 | 4 | 16 | 32], &BridgeRegistry::new()).unwrap();
         assert_eq!(steer.forward.len(), 2);
         assert_eq!(steer.forward[0].0, c2s_767::PLAYER_COMMAND);
         assert_eq!(steer.forward[1].0, c2s_767::PLAYER_INPUT);
@@ -3322,7 +3569,7 @@ mod tests {
         assert_eq!(r.remaining(), 0);
 
         // Mounted: bwd(2) + right(8) = 10 -> RELEASE_SHIFT_KEY + steer_vehicle(sideways=-1.0, forward=-1.0, flags=0x00).
-        let steer_back = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[2 | 8]).unwrap();
+        let steer_back = translate_c2s(&mut ctx, c2s_777::PLAYER_INPUT, &[2 | 8], &BridgeRegistry::new()).unwrap();
         assert_eq!(steer_back.forward.len(), 2);
         assert_eq!(steer_back.forward[0].0, c2s_767::PLAYER_COMMAND);
         let mut r = Reader::new(&steer_back.forward[1].1);
@@ -3385,7 +3632,7 @@ mod tests {
         click.varint(1);
         click.varint(0);
         click.varint(0);
-        let click_act = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data).unwrap();
+        let click_act = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data, &BridgeRegistry::new()).unwrap();
         assert_eq!(click_act.forward.len(), 1);
         assert_eq!(click_act.forward[0].0, c2s_767::CONTAINER_CLICK);
         let mut cr = Reader::new(&click_act.forward[0].1);
@@ -3402,8 +3649,8 @@ mod tests {
         // C2S CONTAINER_CLOSE removes container 3 from cache.
         let mut close = Writer::new();
         close.varint(3);
-        let _ = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &close.data).unwrap();
-        let after_close = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data).unwrap();
+        let _ = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLOSE, &close.data, &BridgeRegistry::new()).unwrap();
+        let after_close = translate_c2s(&mut ctx, c2s_777::CONTAINER_CLICK, &click.data, &BridgeRegistry::new()).unwrap();
         let mut acr = Reader::new(&after_close.forward[0].1);
         let _ = acr.u8().unwrap();
         let _ = acr.varint().unwrap();
@@ -3979,6 +4226,7 @@ mod tests {
             &mut ctx,
             gameplay::ids_777::serverbound::PLACE_RECIPE,
             &place.data,
+            &reg,
         )
         .unwrap();
         assert_eq!(place_act.forward.len(), 1);
@@ -4026,6 +4274,7 @@ mod tests {
             &mut ctx,
             gameplay::ids_777::serverbound::PLACE_RECIPE,
             &place.data,
+            &reg,
         )
         .unwrap();
         assert!(dropped.forward.is_empty());
@@ -4317,6 +4566,7 @@ mod tests {
             &mut ctx,
             gameplay::ids_777::serverbound::MOVE_VEHICLE,
             &mv_c2s.data,
+            &reg,
         )
         .unwrap();
         assert_eq!(
@@ -4336,6 +4586,7 @@ mod tests {
             &mut ctx,
             gameplay::ids_777::serverbound::SIGN_UPDATE,
             &sign.data,
+            &reg,
         )
         .unwrap();
         assert_eq!(
@@ -4351,11 +4602,12 @@ mod tests {
         assert_eq!(sr.string(384).unwrap(), "d");
         assert_eq!(sr.remaining(), 0);
 
-        // C2S PICK_ITEM_FROM_BLOCK (36) and PICK_ITEM_FROM_ENTITY (37) drop cleanly.
+        // C2S PICK_ITEM_FROM_BLOCK (36) and PICK_ITEM_FROM_ENTITY (37) drop cleanly when unknown.
         let pick_block = translate_c2s(
             &mut ctx,
             gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
             &[0; 9],
+            &reg,
         )
         .unwrap();
         assert!(pick_block.forward.is_empty());
@@ -4363,6 +4615,7 @@ mod tests {
             &mut ctx,
             gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY,
             &[1, 0],
+            &reg,
         )
         .unwrap();
         assert!(pick_entity.forward.is_empty());
@@ -5036,5 +5289,473 @@ mod tests {
             }
             assert_eq!(r.remaining(), 0);
         }
+    }
+
+    #[test]
+    fn placeholder_entity_metadata_sanitized_in_play_s2c() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_entity(250, "modx:boss".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_entity_mapper(
+            "modx".to_owned(),
+            Arc::new(|_| Some(crate::api::entity_placeholders::ARMOR_STAND)),
+        );
+
+        // ADD_ENTITY for modded entity 77 (type 250 -> armor_stand placeholder).
+        let mut add = Writer::new();
+        add.varint(77);
+        add.uuid(0x11);
+        add.varint(250);
+        add.f64(0.0);
+        add.f64(64.0);
+        add.f64(0.0);
+        add.i8(0);
+        add.i8(0);
+        add.i8(0);
+        add.varint(0);
+        add.i16(0);
+        add.i16(0);
+        add.i16(0);
+        let _ = ctx.translate_s2c(s2c_767::ADD_ENTITY, &add.data, &reg).unwrap();
+        assert!(ctx.placeholder_entities.contains(&77));
+
+        // SET_ENTITY_DATA keeps base idx 0 BYTE (0) and strips subclass idx 15 INT (1).
+        let mut meta = Writer::new();
+        meta.varint(77);
+        meta.u8(0);
+        meta.varint(0); // BYTE
+        meta.i8(0x01);
+        meta.u8(15);
+        meta.varint(1); // INT
+        meta.varint(99);
+        meta.u8(0xFF);
+        let act = ctx
+            .translate_s2c(s2c_767::SET_ENTITY_DATA, &meta.data, &reg)
+            .unwrap();
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 77);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 0); // BYTE
+        assert_eq!(r.i8().unwrap(), 0x01);
+        assert_eq!(r.u8().unwrap(), 0xFF);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn open_screen_and_advanced_open_screen_reply_container_close_on_modded_menu() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        ctx.remap.record_menu(31, "mymod:crusher".into());
+        let reg = BridgeRegistry::new();
+
+        let mut open = Writer::new();
+        open.varint(6);
+        open.varint(31);
+        write_nbt_text(&mut open, "Crusher");
+        let act = ctx
+            .translate_s2c(s2c_767::OPEN_SCREEN, &open.data, &reg)
+            .unwrap();
+        assert!(act.forward.is_empty());
+        assert_eq!(act.reply_to_sender, vec![(c2s_767::CONTAINER_CLOSE, vec![6])]);
+
+        let mut adv = Writer::new();
+        adv.varint(8);
+        adv.varint(31);
+        write_nbt_text(&mut adv, "AdvCrusher");
+        adv.byte_array(&[0xAA]);
+        let mut payload = Writer::new();
+        payload.string("neoforge:advanced_open_screen");
+        payload.bytes(&adv.data);
+        let adv_act = ctx
+            .translate_s2c(s2c_767::CUSTOM_PAYLOAD, &payload.data, &reg)
+            .unwrap();
+        assert!(adv_act.forward.is_empty());
+        assert_eq!(
+            adv_act.reply_to_sender,
+            vec![(c2s_767::CONTAINER_CLOSE, vec![8])]
+        );
+    }
+
+    #[test]
+    fn start_configuration_clears_all_session_state_and_fires_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let f_clone = Arc::clone(&fired);
+        let mut reg = BridgeRegistry::new();
+        reg.register_session_reconfigure_hook(Arc::new(move |_| {
+            f_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        ctx.entities.insert(5, 10);
+        ctx.placeholder_entities.insert(5);
+        ctx.recent_blocks.insert(123, 1);
+        ctx.remap.record_item(2_500, "mymod:x".into());
+        ctx.dimension_types.push((
+            "minecraft:overworld".into(),
+            crate::translate::DimensionInfo {
+                min_y: -64,
+                height: 384,
+                sea_level: 63,
+            },
+        ));
+        ctx.menu_extra_revision = 3;
+        ctx.containers
+            .set_slot(0, 5, containers::CachedSlot::empty());
+
+        let act = ctx
+            .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg)
+            .unwrap();
+        assert!(ctx.entities.is_empty());
+        assert!(ctx.placeholder_entities.is_empty());
+        assert!(ctx.recent_blocks.is_empty());
+        assert!(ctx.dimension_types.is_empty());
+        assert_eq!(ctx.menu_extra_revision, 0);
+        assert_eq!(ctx.remap.item_resource_name(2_500), None);
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        // Emits START_CONFIGURATION + both proactive queries (sunrise:payloads + sunrise:menu_extra).
+        assert_eq!(act.forward.len(), 3);
+        assert_eq!(act.forward[0].0, s2c_777::START_CONFIGURATION);
+    }
+
+    #[test]
+    fn remove_entities_clears_vehicle_state_only_for_active_vehicle() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        let reg = BridgeRegistry::new();
+
+        ctx.in_vehicle = true;
+        ctx.vehicle_entity_id = Some(44);
+        ctx.entities.insert(44, 10);
+        ctx.entities.insert(99, 10);
+        ctx.placeholder_entities.insert(99);
+
+        // Removing unrelated entity 99 leaves vehicle state intact.
+        let mut rem_other = Writer::new();
+        rem_other.varint(1);
+        rem_other.varint(99);
+        let _ = ctx
+            .translate_s2c(s2c_767::REMOVE_ENTITIES, &rem_other.data, &reg)
+            .unwrap();
+        assert!(ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, Some(44));
+        assert!(!ctx.placeholder_entities.contains(&99));
+
+        // Removing vehicle entity 44 clears in_vehicle and vehicle_entity_id.
+        let mut rem_veh = Writer::new();
+        rem_veh.varint(1);
+        rem_veh.varint(44);
+        let _ = ctx
+            .translate_s2c(s2c_767::REMOVE_ENTITIES, &rem_veh.data, &reg)
+            .unwrap();
+        assert!(!ctx.in_vehicle);
+        assert_eq!(ctx.vehicle_entity_id, None);
+    }
+
+    #[test]
+    fn advanced_container_set_data_forwards_i32_via_menu_data_when_negotiated() {
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+
+        let make_acd = |val: i32| {
+            let mut body = Writer::new();
+            body.u8(7);
+            body.i16(3);
+            body.varint(val);
+            let mut pkt = Writer::new();
+            pkt.string("neoforge:advanced_container_set_data");
+            pkt.bytes(&body.data);
+            pkt.data
+        };
+
+        // Without negotiation (rev 0), out-of-i16 clamps and increments diagnostic counter.
+        crate::diag::reset_key("container_data_clamped", "container_7_3");
+        let clamped = ctx
+            .translate_s2c(s2c_767::CUSTOM_PAYLOAD, &make_acd(100_000), &reg)
+            .unwrap();
+        assert_eq!(clamped.forward[0].0, s2c_777::CONTAINER_SET_DATA);
+        assert_eq!(
+            crate::diag::count("container_data_clamped", "container_7_3"),
+            1
+        );
+
+        // With menu_extra_revision >= 2, full i32 forwards on sunrise:menu_data.
+        ctx.menu_extra_revision = 2;
+        let live = ctx
+            .translate_s2c(s2c_767::CUSTOM_PAYLOAD, &make_acd(100_000), &reg)
+            .unwrap();
+        assert_eq!(live.forward[0].0, s2c_777::CUSTOM_PAYLOAD);
+        let mut r = Reader::new(&live.forward[0].1);
+        assert_eq!(
+            r.string(256).unwrap(),
+            crate::translate::configuration::SUNRISE_MENU_DATA_CHANNEL
+        );
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.u16().unwrap(), 3);
+        assert_eq!(r.i32().unwrap(), 100_000);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn creative_mode_slot_passes_active_registry_and_remap_table() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        // Shift item 1 -> 557 via frozen registry.
+        ctx.remap.record_item(557, "minecraft:stone".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_item_mapper("modc".to_owned(), Arc::new(|_| Some(888)));
+        let stone_777 = crate::vanilla_registries::vanilla_item_name_to_777("minecraft:stone")
+            .unwrap();
+
+        let mut creative = Writer::new();
+        creative.i16(36);
+        creative.varint(4); // count
+        creative.varint(stone_777); // 777 stone
+        creative.varint(0);
+        creative.varint(0);
+        let act = ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT,
+                &creative.data,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(
+            act.forward[0].0,
+            gameplay::ids_767::serverbound::SET_CREATIVE_MODE_SLOT
+        );
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.i16().unwrap(), 36);
+        assert_eq!(r.varint().unwrap(), 4);
+        assert_eq!(r.varint().unwrap(), 557); // reverse-remapped via active RemapTable!
+    }
+
+    #[test]
+    fn set_entity_link_and_play_resource_packs_and_server_links_translate() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        let reg = BridgeRegistry::new();
+
+        // SET_ENTITY_LINK (0x59 -> 102)
+        let mut link = Writer::new();
+        link.i32(10);
+        link.i32(20);
+        let link_act = ctx
+            .translate_s2c(s2c_767::SET_ENTITY_LINK, &link.data, &reg)
+            .unwrap();
+        assert_eq!(link_act.forward, vec![(s2c_777::SET_ENTITY_LINK, link.data)]);
+
+        // RESOURCE_PACK_POP (0x45 -> 81)
+        let mut pop = Writer::new();
+        pop.bool(true);
+        pop.uuid(0xABCD);
+        let pop_act = ctx
+            .translate_s2c(s2c_767::RESOURCE_PACK_POP, &pop.data, &reg)
+            .unwrap();
+        assert_eq!(pop_act.forward, vec![(s2c_777::RESOURCE_PACK_POP, pop.data)]);
+
+        // RESOURCE_PACK_PUSH (0x46 -> 82) rewrites legacy prompt text component.
+        let mut click = std::collections::BTreeMap::new();
+        click.insert("action".to_owned(), crate::wire::NbtValue::String("open_url".into()));
+        click.insert("value".to_owned(), crate::wire::NbtValue::String("https://rp.example".into()));
+        let mut prompt = std::collections::BTreeMap::new();
+        prompt.insert("text".to_owned(), crate::wire::NbtValue::String("Use RP".into()));
+        prompt.insert("clickEvent".to_owned(), crate::wire::NbtValue::Compound(click.clone()));
+        let mut push = Writer::new();
+        push.uuid(0x1234);
+        push.string("https://rp.example/a.zip");
+        push.string("deadbeef");
+        push.bool(false);
+        push.bool(true);
+        crate::wire::write_nbt_value(&mut push, &crate::wire::NbtValue::Compound(prompt));
+        let push_act = ctx
+            .translate_s2c(s2c_767::RESOURCE_PACK_PUSH, &push.data, &reg)
+            .unwrap();
+        assert_eq!(push_act.forward[0].0, s2c_777::RESOURCE_PACK_PUSH);
+        let mut pr = Reader::new(&push_act.forward[0].1);
+        let _ = pr.uuid().unwrap();
+        assert_eq!(pr.string(256).unwrap(), "https://rp.example/a.zip");
+        assert_eq!(pr.string(40).unwrap(), "deadbeef");
+        assert!(!pr.bool().unwrap());
+        assert!(pr.bool().unwrap());
+        let crate::wire::NbtValue::Compound(pm) = crate::wire::read_nbt_value(&mut pr).unwrap()
+        else {
+            panic!("expected prompt compound");
+        };
+        assert!(!pm.contains_key("clickEvent"));
+        assert!(pm.contains_key("click_event"));
+
+        // SERVER_LINKS (0x7B -> 140) rewrites custom link label.
+        let mut label = std::collections::BTreeMap::new();
+        label.insert("text".to_owned(), crate::wire::NbtValue::String("Docs".into()));
+        label.insert("clickEvent".to_owned(), crate::wire::NbtValue::Compound(click));
+        let mut links = Writer::new();
+        links.varint(1);
+        links.bool(false);
+        crate::wire::write_nbt_value(&mut links, &crate::wire::NbtValue::Compound(label));
+        links.string("https://docs.example");
+        let links_act = ctx
+            .translate_s2c(s2c_767::SERVER_LINKS, &links.data, &reg)
+            .unwrap();
+        assert_eq!(links_act.forward[0].0, s2c_777::SERVER_LINKS);
+        let mut lr = Reader::new(&links_act.forward[0].1);
+        assert_eq!(lr.varint().unwrap(), 1);
+        assert!(!lr.bool().unwrap());
+        let crate::wire::NbtValue::Compound(lm) = crate::wire::read_nbt_value(&mut lr).unwrap()
+        else {
+            panic!("expected label compound");
+        };
+        assert!(lm.contains_key("click_event"));
+        assert_eq!(lr.string(256).unwrap(), "https://docs.example");
+
+        // C2S RESOURCE_PACK (50 -> 0x2B)
+        let mut resp = Writer::new();
+        resp.uuid(0x1234);
+        resp.varint(3);
+        let resp_act = ctx
+            .translate_c2s(c2s_777::RESOURCE_PACK, &resp.data, &reg)
+            .unwrap();
+        assert_eq!(resp_act.forward, vec![(c2s_767::RESOURCE_PACK, resp.data)]);
+    }
+
+    #[test]
+    fn pick_item_from_block_and_entity_use_recent_state_and_cached_inventory() {
+        let pack_pos = |x: i32, y: i32, z: i32| -> i64 {
+            ((i64::from(x) & 0x3FF_FFFF) << 38)
+                | ((i64::from(z) & 0x3FF_FFFF) << 12)
+                | (i64::from(y) & 0xFFF)
+        };
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.set_state(ProtocolState::Play);
+        let reg = BridgeRegistry::new();
+        // Record stone item (id 1) and armor_stand item (id 1084).
+        ctx.remap.record_item(1, "minecraft:stone".into());
+        ctx.remap.record_item(1084, "minecraft:armor_stand".into());
+        ctx.remap
+            .record_entity(crate::vanilla_registries::ENTITY_767_ARMOR_STAND, "minecraft:armor_stand".into());
+
+        // Populate hotbar slot 2 (menu slot 38) with stone (id 1) and main inv slot 10 with armor_stand (id 1084).
+        let mut slot_stone = Writer::new();
+        slot_stone.i8(-2);
+        slot_stone.varint(1);
+        slot_stone.i16(2);
+        slot_stone.varint(1);
+        slot_stone.varint(1);
+        slot_stone.varint(0);
+        slot_stone.varint(0);
+        let _ = ctx
+            .translate_s2c(s2c_767::CONTAINER_SET_SLOT, &slot_stone.data, &reg)
+            .unwrap();
+
+        let mut slot_stand = Writer::new();
+        slot_stand.i8(-2);
+        slot_stand.varint(2);
+        slot_stand.i16(10);
+        slot_stand.varint(1);
+        slot_stand.varint(1084);
+        slot_stand.varint(0);
+        slot_stand.varint(0);
+        let _ = ctx
+            .translate_s2c(s2c_767::CONTAINER_SET_SLOT, &slot_stand.data, &reg)
+            .unwrap();
+
+        // 1. BLOCK_UPDATE at (3, 64, 5) with stone state 1.
+        let pos1 = pack_pos(3, 64, 5);
+        let mut bu = Writer::new();
+        bu.i64(pos1);
+        bu.varint(1);
+        let _ = ctx.translate_s2c(s2c_767::BLOCK_UPDATE, &bu.data, &reg).unwrap();
+        let mut pick1 = Writer::new();
+        pick1.i64(pos1);
+        pick1.bool(false);
+        let p1 = ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
+                &pick1.data,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(
+            p1.forward,
+            vec![(gameplay::ids_767::serverbound::PICK_ITEM, vec![2])]
+        );
+
+        // 2. SECTION_BLOCKS_UPDATE at section (1, 4, 2) with local (2, 3, 4) -> (18, 67, 36) state 1.
+        let section_pos = ((1i64 & 0x3F_FFFF) << 42) | ((2i64 & 0x3F_FFFF) << 20) | (4i64 & 0xF_FFFF);
+        let local = (2u64 << 8) | (4u64 << 4) | 3u64;
+        let entry = ((1u64) << 12) | local;
+        let mut sbu = Writer::new();
+        sbu.i64(section_pos);
+        sbu.varint(1);
+        sbu.varlong(entry as i64);
+        let _ = ctx
+            .translate_s2c(s2c_767::SECTION_BLOCKS_UPDATE, &sbu.data, &reg)
+            .unwrap();
+        let pos2 = pack_pos(18, 67, 36);
+        let mut pick2 = Writer::new();
+        pick2.i64(pos2);
+        pick2.bool(false);
+        let p2 = ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
+                &pick2.data,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(
+            p2.forward,
+            vec![(gameplay::ids_767::serverbound::PICK_ITEM, vec![2])]
+        );
+
+        // 3. ADD_ENTITY for armor stand id 50 -> PICK_ITEM_FROM_ENTITY emits slot 10.
+        let mut add = Writer::new();
+        add.varint(50);
+        add.uuid(0x50);
+        add.varint(crate::vanilla_registries::ENTITY_767_ARMOR_STAND);
+        add.f64(0.0);
+        add.f64(64.0);
+        add.f64(0.0);
+        add.i8(0);
+        add.i8(0);
+        add.i8(0);
+        add.varint(0);
+        add.i16(0);
+        add.i16(0);
+        add.i16(0);
+        let _ = ctx.translate_s2c(s2c_767::ADD_ENTITY, &add.data, &reg).unwrap();
+        let mut pe = Writer::new();
+        pe.varint(50);
+        pe.bool(false);
+        let pe_act = ctx
+            .translate_c2s(
+                gameplay::ids_777::serverbound::PICK_ITEM_FROM_ENTITY,
+                &pe.data,
+                &reg,
+            )
+            .unwrap();
+        assert_eq!(
+            pe_act.forward,
+            vec![(gameplay::ids_767::serverbound::PICK_ITEM, vec![10])]
+        );
+
+        // Missing block/entity drops cleanly.
+        let mut missing = Writer::new();
+        missing.i64(pack_pos(999, 10, 999));
+        missing.bool(false);
+        assert!(
+            ctx.translate_c2s(
+                gameplay::ids_777::serverbound::PICK_ITEM_FROM_BLOCK,
+                &missing.data,
+                &reg,
+            )
+            .unwrap()
+            .forward
+            .is_empty()
+        );
     }
 }

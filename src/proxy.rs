@@ -583,8 +583,10 @@ mod tests {
         // Client sends LoginAcknowledged.
         wire::write_frame(&mut client, 0x03, &[], None).unwrap();
 
-        // Proxy sends proactive sunrise:payloads Query; client answers with empty Offer.
+        // Proxy sends proactive sunrise:payloads Query and sunrise:menu_extra Query; client answers Offer.
         let (id, _q) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x01);
+        let (id, _mq) = wire::read_frame(&mut client, None).unwrap();
         assert_eq!(id, 0x01);
         let mut offer = Writer::new();
         offer.string("sunrise:payloads");
@@ -668,8 +670,10 @@ mod tests {
         // Client now sends compressed LoginAcknowledged.
         wire::write_frame(&mut client, 0x03, &[], Some(256)).unwrap();
 
-        // Proxy sends proactive sunrise:payloads Query; client answers with empty Offer.
+        // Proxy sends proactive sunrise:payloads Query and sunrise:menu_extra Query; client answers Offer.
         let (id, _q) = wire::read_frame(&mut client, Some(256)).unwrap();
+        assert_eq!(id, 0x01);
+        let (id, _mq) = wire::read_frame(&mut client, Some(256)).unwrap();
         assert_eq!(id, 0x01);
         let mut offer = Writer::new();
         offer.string("sunrise:payloads");
@@ -791,6 +795,11 @@ mod tests {
         let mut qr = Reader::new(&q_reply);
         assert_eq!(qr.string(256).unwrap(), SUNRISE_PAYLOADS_CHANNEL);
         assert_eq!(qr.rest(), &[0x00, 0x01]);
+        let (id, mq_reply) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(id, 0x01);
+        let mut mqr = Reader::new(&mq_reply);
+        assert_eq!(mqr.string(256).unwrap(), crate::translate::configuration::SUNRISE_MENU_EXTRA_CHANNEL);
+        assert_eq!(mqr.rest(), &[0x00, crate::translate::configuration::SUNRISE_MENU_EXTRA_REVISION]);
 
         // Sleep briefly so server's FinishConfiguration arrives while Offer is still pending.
         thread::sleep(Duration::from_millis(100));
@@ -926,7 +935,8 @@ mod tests {
         wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
         assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x02);
         wire::write_frame(&mut client, 0x03, &[], None).unwrap();
-        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // Query
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:payloads Query
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:menu_extra Query
         let mut offer = Writer::new();
         offer.string("sunrise:payloads");
         offer.bytes(&[0x01, 0x01, 0x00]);
@@ -940,6 +950,97 @@ mod tests {
         assert_eq!(payload, vec![7; 8]);
         wire::write_frame(&mut client, play::c2s_777::MOVE_PLAYER_POS, &[1], None).unwrap();
         wire::write_frame(&mut client, play::c2s_777::KEEP_ALIVE, &[7; 8], None).unwrap();
+        drop(client);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn end_to_end_tcp_proxy_splits_set_slot_cursor_and_player_inventory() {
+        use crate::translate::containers::{S2C_777_SET_CURSOR_ITEM, S2C_777_SET_PLAYER_INVENTORY};
+        use crate::translate::play;
+        use crate::wire::{self, Reader, Writer};
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for expected in [0x00, 0x00] {
+                assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, expected);
+            }
+            let mut lf = Writer::new();
+            lf.bytes(&[0x55; 16]);
+            lf.string("SlotTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, None).unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03);
+            wire::write_frame(&mut sock, 0x03, &[], None).unwrap();
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x03);
+
+            // Play 0x15 window_id = -1 (cursor item) -> 777 SET_CURSOR_ITEM (98).
+            let mut cursor = Writer::new();
+            cursor.i8(-1);
+            cursor.varint(4);
+            cursor.i16(-1);
+            cursor.varint(3); // count
+            cursor.varint(10); // item_id
+            cursor.varint(0);
+            cursor.varint(0);
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_SET_SLOT, &cursor.data, None)
+                .unwrap();
+
+            // Play 0x15 window_id = -2 (player inventory) -> 777 SET_PLAYER_INVENTORY (110).
+            let mut inv = Writer::new();
+            inv.i8(-2);
+            inv.varint(5);
+            inv.i16(7);
+            inv.varint(12); // count
+            inv.varint(10); // item_id
+            inv.varint(0);
+            inv.varint(0);
+            wire::write_frame(&mut sock, play::s2c_767::CONTAINER_SET_SLOT, &inv.data, None)
+                .unwrap();
+        });
+
+        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut hs = Writer::new();
+        hs.varint(777);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+        let mut hello = Writer::new();
+        hello.string("SlotTester");
+        hello.bytes(&[0x55; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x02);
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:payloads Query
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // sunrise:menu_extra Query
+        let mut offer = Writer::new();
+        offer.string("sunrise:payloads");
+        offer.bytes(&[0x01, 0x01, 0x00]);
+        wire::write_frame(&mut client, 0x02, &offer.data, None).unwrap();
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x01); // Offer
+        assert_eq!(wire::read_frame(&mut client, None).unwrap().0, 0x03); // Finish
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+
+        let (cid, cpayload) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(cid, S2C_777_SET_CURSOR_ITEM);
+        let mut cr = Reader::new(&cpayload);
+        assert_eq!(cr.varint().unwrap(), 3);
+        assert_eq!(cr.varint().unwrap(), 10);
+
+        let (iid, ipayload) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(iid, S2C_777_SET_PLAYER_INVENTORY);
+        let mut ir = Reader::new(&ipayload);
+        assert_eq!(ir.varint().unwrap(), 7);
+        assert_eq!(ir.varint().unwrap(), 12);
+        assert_eq!(ir.varint().unwrap(), 10);
+
         drop(client);
         server_thread.join().unwrap();
     }

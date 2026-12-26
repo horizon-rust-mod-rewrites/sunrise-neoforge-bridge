@@ -22,10 +22,11 @@
 use std::collections::HashMap;
 
 use crate::api::BridgeRegistry;
+use crate::diag;
 use crate::remap::RemapTable;
-use crate::translate::{item, text};
-use crate::vanilla_registries::map_vanilla_command_arg_767_to_777;
-use crate::wire::{read_nbt_raw, Reader, WireError, WireResult, Writer};
+use crate::translate::{containers, item, text};
+use crate::vanilla_registries;
+use crate::wire::{Reader, WireError, WireResult, Writer};
 
 /// Verified MC `1.21.1` (protocol `767`) Play packet IDs from `generated/reports/packets.json`.
 pub mod ids_767 {
@@ -97,50 +98,52 @@ pub mod ids_777 {
     }
 }
 
-/// Maximum nesting depth when skipping embedded `767` item stacks inside `ItemCost` predicates.
-const MAX_COST_DEPTH: usize = 8;
-
-/// Vanilla `1.21.1` `minecraft:color` (`16`) renamed to `minecraft:team_color` (`16`) in `26.3`.
-const ARG_COLOR_767: i32 = 16;
-const ARG_TEAM_COLOR_777: i32 = 16;
-
 // ===========================================================================
 // 1. Status effects & attributes
 // ===========================================================================
 
 /// Translate `ClientboundUpdateMobEffectPacket` (`767: 0x76 -> 777: 135`).
 ///
-/// Layout is identical in both versions:
-/// `(entity_id: VarInt, effect_id: VarInt, amplifier: VarInt, duration: VarInt, flags: i8)`.
-/// Flag bits: `1` ambient, `2` visible, `4` show_icon, `8` blend.
+/// Returns `Ok(None)` when the mob effect is unmapped/modded so raw `767` IDs never leak.
 pub fn translate_update_mob_effect_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
-    let mut w = Writer::with_capacity(payload.len() + 2);
-    w.varint(r.varint()?); // entity_id
+    let entity_id = r.varint()?;
     let effect_767 = r.varint()?;
-    w.varint(remap.remap_mob_effect(effect_767));
-    w.varint(r.varint()?); // amplifier
-    w.varint(r.varint()?); // duration
-    w.i8(r.i8()?); // flags
-    Ok(w.data)
+    let amplifier = r.varint()?;
+    let duration = r.varint()?;
+    let flags = r.i8()?;
+    let Some(effect_777) = remap.remap_mob_effect(effect_767) else {
+        return Ok(None);
+    };
+    let mut w = Writer::with_capacity(payload.len() + 2);
+    w.varint(entity_id);
+    w.varint(effect_777);
+    w.varint(amplifier);
+    w.varint(duration);
+    w.i8(flags);
+    Ok(Some(w.data))
 }
 
 /// Translate `ClientboundRemoveMobEffectPacket` (`767: 0x43 -> 777: 79`).
 ///
-/// Layout is identical in both versions: `(entity_id: VarInt, effect_id: VarInt)`.
+/// Returns `Ok(None)` when the mob effect is unmapped/modded so raw `767` IDs never leak.
 pub fn translate_remove_mob_effect_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
-    let mut w = Writer::with_capacity(payload.len() + 2);
-    w.varint(r.varint()?); // entity_id
+    let entity_id = r.varint()?;
     let effect_767 = r.varint()?;
-    w.varint(remap.remap_mob_effect(effect_767));
-    Ok(w.data)
+    let Some(effect_777) = remap.remap_mob_effect(effect_767) else {
+        return Ok(None);
+    };
+    let mut w = Writer::with_capacity(payload.len() + 2);
+    w.varint(entity_id);
+    w.varint(effect_777);
+    Ok(Some(w.data))
 }
 
 /// Translate `ClientboundUpdateAttributesPacket` (`767: 0x75 -> 777: 134`).
@@ -169,9 +172,10 @@ pub fn translate_update_attributes_767_to_777(
             let op = r.varint()?;
             mods.push((id, amount, op));
         }
-        let mapped_attr = remap.remap_attribute(attr_767);
-        if mapped_attr >= 0 {
-            kept.push((mapped_attr, base, mods));
+        if let Some(mapped_attr) = remap.remap_attribute(attr_767) {
+            if mapped_attr >= 0 {
+                kept.push((mapped_attr, base, mods));
+            }
         }
     }
 
@@ -506,11 +510,87 @@ pub fn translate_set_creative_mode_slot_777_to_767(
     Ok(w.data)
 }
 
-/// `PICK_ITEM_FROM_BLOCK` (`777: 36`) and `PICK_ITEM_FROM_ENTITY` (`777: 37`) carry a world
-/// position or entity ID, whereas `767` `pick_item` (`0x20`) expects a player inventory slot
-/// `VarInt`. Without a full server-side ray/entity lookup, they are safely dropped.
+/// Legacy helper retained for callers that drop pick-item packets unconditionally.
+#[allow(dead_code)]
 pub fn translate_pick_item_unsupported() -> Option<Vec<u8>> {
     None
+}
+
+/// Translate `PICK_ITEM_FROM_BLOCK` (`777: 36` -> `767: 0x20`) using recently observed block
+/// states and the player's cached inventory (`container 0`). Returns `Ok(None)` if unknown.
+pub fn translate_pick_item_from_block_777_to_767(
+    payload: &[u8],
+    recent_blocks: &HashMap<i64, u32>,
+    containers: &containers::ContainerShadowCache,
+    remap: &RemapTable,
+) -> WireResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let _include_data = r.bool()?;
+    let Some(&state_767) = recent_blocks.get(&pos) else {
+        return Ok(None);
+    };
+    let Some(block_name) = vanilla_registries::vanilla_block_name_from_state_767(state_767) else {
+        return Ok(None);
+    };
+    let Some(item_767) = remap.item_id_767_by_name(block_name) else {
+        return Ok(None);
+    };
+    let Some(inv_slot) = containers.find_player_inv_slot_for_item_767(item_767) else {
+        return Ok(None);
+    };
+    let mut w = Writer::with_capacity(4);
+    w.varint(inv_slot);
+    Ok(Some(w.data))
+}
+
+/// Translate `PICK_ITEM_FROM_ENTITY` (`777: 37` -> `767: 0x20`) using tracked entity types
+/// and the player's cached inventory (`container 0`). Returns `Ok(None)` if unknown.
+pub fn translate_pick_item_from_entity_777_to_767(
+    payload: &[u8],
+    entities: &HashMap<i32, i32>,
+    containers: &containers::ContainerShadowCache,
+    remap: &RemapTable,
+) -> WireResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    let entity_id = r.varint()?;
+    let _include_data = r.bool()?;
+    let Some(&entity_type_767) = entities.get(&entity_id) else {
+        return Ok(None);
+    };
+    let Some(entity_name) = remap.entity_resource_name(entity_type_767) else {
+        return Ok(None);
+    };
+    let direct_item = match entity_name.as_str() {
+        "minecraft:boat" => Some("minecraft:oak_boat"),
+        "minecraft:chest_boat" => Some("minecraft:oak_chest_boat"),
+        "minecraft:minecart"
+        | "minecraft:chest_minecart"
+        | "minecraft:furnace_minecart"
+        | "minecraft:hopper_minecart"
+        | "minecraft:tnt_minecart"
+        | "minecraft:armor_stand"
+        | "minecraft:item_frame"
+        | "minecraft:glow_item_frame"
+        | "minecraft:painting"
+        | "minecraft:end_crystal" => Some(entity_name.as_str()),
+        _ => None,
+    };
+    let item_767 = direct_item
+        .and_then(|name| remap.item_id_767_by_name(name))
+        .or_else(|| {
+            let egg = format!("{entity_name}_spawn_egg");
+            remap.item_id_767_by_name(&egg)
+        });
+    let Some(item_767) = item_767 else {
+        return Ok(None);
+    };
+    let Some(inv_slot) = containers.find_player_inv_slot_for_item_767(item_767) else {
+        return Ok(None);
+    };
+    let mut w = Writer::with_capacity(4);
+    w.varint(inv_slot);
+    Ok(Some(w.data))
 }
 
 // ===========================================================================
@@ -578,52 +658,163 @@ pub fn translate_open_book_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
 // 6. Commands, recipes, cooldowns & combat kill
 // ===========================================================================
 
+struct CommandNode {
+    flags: u8,
+    children: Vec<i32>,
+    redirect: Option<i32>,
+    name: Option<String>,
+    parser_777: Option<i32>,
+    parser_props: Vec<u8>,
+    suggestions: Option<String>,
+}
+
 /// Translate `ClientboundCommandsPacket` (`767: 0x11 -> 777: 16`).
 ///
-/// Walks every command node, preserves node flags (`kind`, `executable`, `redirect`,
-/// `suggestions`, and `restricted`), remaps every argument node's `parser_id` (`767 -> 777`,
-/// explicitly mapping `16` `minecraft:color` -> `16` `minecraft:team_color`), and copies
-/// the exact parser properties for all 54 vanilla `1.21.1` argument types.
-/// Returns `Err` if a node references an unknown/modded parser ID whose properties cannot
-/// be framed safely.
-pub fn translate_commands_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
+/// Uses [`RemapTable`] to resolve shifted vanilla argument parsers and
+/// [`BridgeRegistry::skip_command_argument`] to degrade modded parsers to
+/// `brigadier:string (SINGLE_WORD)`. If an unskippable modded parser is encountered,
+/// truncates cleanly, sanitizes child/redirect edges, and guarantees a valid root node.
+pub fn translate_commands_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
-    let mut w = Writer::with_capacity(payload.len() + 16);
-
     let node_count = r.count(r.remaining())?;
-    w.varint(node_count as i32);
+    let mut nodes: Vec<CommandNode> = Vec::with_capacity(node_count.min(256));
+    let mut truncated = false;
 
     for _ in 0..node_count {
         let flags = r.u8()?;
-        w.u8(flags);
-
         let child_count = r.count(r.remaining())?;
-        w.varint(child_count as i32);
+        let mut children = Vec::with_capacity(child_count.min(32));
         for _ in 0..child_count {
-            w.varint(r.varint()?);
+            children.push(r.varint()?);
         }
-
-        if flags & 0x08 != 0 {
-            w.varint(r.varint()?); // redirect node index
-        }
-
+        let redirect = if flags & 0x08 != 0 {
+            Some(r.varint()?)
+        } else {
+            None
+        };
         let kind = flags & 0x03;
-        if kind >= 1 {
-            w.string(&r.string(32767)?); // literal or argument name
-        }
+        let name = if kind >= 1 {
+            Some(r.string(32767)?)
+        } else {
+            None
+        };
+
+        let mut parser_777 = None;
+        let mut parser_props = Vec::new();
+        let mut suggestions = None;
+
         if kind == 2 {
-            let parser_767 = r.varint()?;
-            let parser_777 = map_command_arg_767_to_777(parser_767)
-                .ok_or(WireError::LimitExceeded("unknown 767 command argument parser"))?;
-            w.varint(parser_777);
-            copy_command_arg_properties_767(parser_767, &mut r, &mut w)?;
+            let wire_parser = r.varint()?;
+            let canonical = remap.canonical_vanilla_command_arg_767(wire_parser);
+            let mapped = remap.remap_command_arg(wire_parser);
+            if let (Some(canon_767), Some(mapped_777)) = (canonical, mapped) {
+                let mut pw = Writer::new();
+                copy_command_arg_properties_767(canon_767, &mut r, &mut pw)?;
+                parser_777 = Some(mapped_777);
+                parser_props = pw.data;
+            } else {
+                let parser_name = remap
+                    .command_argument_type_name(wire_parser)
+                    .unwrap_or_else(|| format!("unknown:command_arg_{wire_parser}"));
+                if let Some(consumed) = registry.skip_command_argument(&parser_name, r.rest()) {
+                    if consumed <= r.remaining() {
+                        let _ = r.bytes(consumed)?;
+                        let mut pw = Writer::with_capacity(1);
+                        pw.varint(0); // brigadier:string SINGLE_WORD
+                        parser_777 = Some(5);
+                        parser_props = pw.data;
+                    } else {
+                        diag::warn_once(
+                            "unknown_command_parser",
+                            &parser_name,
+                            &format!("command argument skipper over-read for '{parser_name}'; truncating COMMANDS tree"),
+                        );
+                        truncated = true;
+                        break;
+                    }
+                } else {
+                    diag::warn_once(
+                        "unknown_command_parser",
+                        &parser_name,
+                        &format!("unknown command argument parser '{parser_name}' (wire id {wire_parser}); truncating COMMANDS tree"),
+                    );
+                    truncated = true;
+                    break;
+                }
+            }
+
             if flags & 0x10 != 0 {
-                w.string(&r.string(32767)?); // custom suggestions identifier
+                suggestions = Some(r.string(32767)?);
             }
         }
+
+        nodes.push(CommandNode {
+            flags,
+            children,
+            redirect,
+            name,
+            parser_777,
+            parser_props,
+            suggestions,
+        });
     }
 
-    w.varint(r.varint()?); // root index
+    let root_index = if truncated {
+        let len = nodes.len() as i32;
+        for node in &mut nodes {
+            node.children.retain(|&c| c >= 0 && c < len);
+            if let Some(redir) = node.redirect {
+                if redir < 0 || redir >= len {
+                    node.redirect = None;
+                    node.flags &= !0x08;
+                }
+            }
+        }
+        if let Some(idx) = nodes.iter().position(|n| (n.flags & 0x03) == 0) {
+            idx as i32
+        } else {
+            nodes.push(CommandNode {
+                flags: 0,
+                children: Vec::new(),
+                redirect: None,
+                name: None,
+                parser_777: None,
+                parser_props: Vec::new(),
+                suggestions: None,
+            });
+            (nodes.len() - 1) as i32
+        }
+    } else {
+        r.varint()?
+    };
+
+    let mut w = Writer::with_capacity(payload.len() + 16);
+    w.varint(nodes.len() as i32);
+    for node in nodes {
+        w.u8(node.flags);
+        w.varint(node.children.len() as i32);
+        for child in node.children {
+            w.varint(child);
+        }
+        if let Some(redir) = node.redirect {
+            w.varint(redir);
+        }
+        if let Some(ref name) = node.name {
+            w.string(name);
+        }
+        if let Some(p) = node.parser_777 {
+            w.varint(p);
+            w.bytes(&node.parser_props);
+        }
+        if let Some(ref sugg) = node.suggestions {
+            w.string(sugg);
+        }
+    }
+    w.varint(root_index);
     Ok(w.data)
 }
 
@@ -655,9 +846,14 @@ pub fn translate_cooldown_767_to_777(payload: &[u8], remap: &RemapTable) -> Wire
     let mut r = Reader::new(payload);
     let item_id = r.varint()?;
     let duration = r.varint()?;
-    let group = remap
-        .item_resource_name(item_id)
-        .unwrap_or_else(|| "minecraft:air".to_owned());
+    let group = remap.item_resource_name(item_id).unwrap_or_else(|| {
+        diag::warn_once(
+            "cooldown_fallback",
+            &format!("item_{item_id}"),
+            &format!("COOLDOWN item id {item_id} has no resource name; falling back to minecraft:air"),
+        );
+        "minecraft:air".to_owned()
+    });
 
     let mut w = Writer::with_capacity(group.len() + 8);
     w.string(&group);
@@ -783,14 +979,6 @@ fn translate_optional_mob_effect_777_to_767(
     Ok(())
 }
 
-fn map_command_arg_767_to_777(arg_id: i32) -> Option<i32> {
-    if arg_id == ARG_COLOR_767 {
-        Some(ARG_TEAM_COLOR_777)
-    } else {
-        map_vanilla_command_arg_767_to_777(arg_id)
-    }
-}
-
 fn copy_command_arg_properties_767(
     parser_767: i32,
     r: &mut Reader<'_>,
@@ -858,11 +1046,8 @@ fn copy_command_arg_properties_767(
     Ok(())
 }
 
-/// Translate one `ItemCost` (`767` `dbs.b` -> `777` `NetCost`).
-///
-/// Reuses [`item::translate_slot_to_template_767_to_777`] whenever exact components are present
-/// by framing the component slice as a synthetic `ItemStack` (`count=1, item_id, comp_count, 0`)
-/// and stripping the trailing/interleaved `removed_count=0` field from the emitted `777` template.
+/// Translate one `ItemCost` (`767` `dbs.b` -> `777` `NetCost`) using canonical component IDs
+/// and registered [`crate::api::DataComponentDecoder`] hooks.
 fn translate_item_cost_767_to_777(
     r: &mut Reader<'_>,
     w: &mut Writer,
@@ -872,497 +1057,23 @@ fn translate_item_cost_767_to_777(
     let item_id = r.varint()?;
     let count = r.varint()?;
     let comp_count = r.count(256)?;
+    let mapped_item = remap.remap_item(item_id, registry);
     if comp_count == 0 {
-        w.varint(remap.remap_item(item_id, registry));
+        w.varint(mapped_item);
         w.varint(count);
         w.varint(0);
         return Ok(());
     }
-
-    let comp_start_rest = r.rest();
-    for _ in 0..comp_count {
-        let comp_id = r.varint()?;
-        if !skip_767_component(comp_id, r, 0)? {
-            return Err(WireError::LimitExceeded("unknown 767 item cost component"));
-        }
-    }
-    let consumed = comp_start_rest.len() - r.remaining();
-    let comp_bytes = &comp_start_rest[..consumed];
-
-    let mut synth_in = Writer::with_capacity(comp_bytes.len() + 16);
-    synth_in.varint(1); // ItemStackTemplate requires count > 0
-    synth_in.varint(item_id);
-    synth_in.varint(comp_count as i32);
-    synth_in.varint(0); // removed_count = 0
-    synth_in.bytes(comp_bytes);
-
-    let mut synth_out = Writer::with_capacity(comp_bytes.len() + 16);
-    let synced = item::translate_slot_to_template_767_to_777(
-        &mut Reader::new(&synth_in.data),
-        &mut synth_out,
-        remap,
-        registry,
-    )?;
-    if !synced {
-        return Err(WireError::LimitExceeded("desynced merchant item cost component"));
-    }
-
-    let mut sr = Reader::new(&synth_out.data);
-    let mapped_item = sr.varint()?;
-    let _synth_count = sr.varint()?;
-    let added_len = sr.varint()?;
-    let _removed_len = sr.varint()?;
-    let added_entries = sr.rest();
-
+    let added = item::translate_exact_components_767_to_777(r, comp_count, remap, registry)?;
     w.varint(mapped_item);
     w.varint(count);
-    w.varint(added_len);
-    w.bytes(added_entries);
-    Ok(())
-}
-
-fn skip_767_patch(r: &mut Reader<'_>, depth: usize) -> WireResult<bool> {
-    let added_count = r.count(256)?;
-    let removed_count = r.count(256)?;
-    for _ in 0..added_count {
-        let comp_id = r.varint()?;
-        if !skip_767_component(comp_id, r, depth)? {
-            return Ok(false);
-        }
-    }
-    for _ in 0..removed_count {
-        let _ = r.varint()?;
-    }
-    Ok(true)
-}
-
-fn skip_767_slot(r: &mut Reader<'_>, depth: usize, optional: bool) -> WireResult<bool> {
-    if depth >= MAX_COST_DEPTH {
-        return Ok(false);
-    }
-    let count = r.varint()?;
-    if count <= 0 {
-        if optional {
-            return Ok(true);
-        }
-        return Err(WireError::LimitExceeded(
-            "empty item cannot appear in non-optional 767 slot",
-        ));
-    }
-    let _item_id = r.varint()?;
-    skip_767_patch(r, depth)
-}
-
-/// Advance `r` past exactly one vanilla `1.21.1` (`767`) data component value (`0..=56`).
-/// Mirrors `src/translate/item.rs` byte-for-byte. Returns `Ok(false)` on unknown IDs or depth cap.
-fn skip_767_component(comp_id: i32, r: &mut Reader<'_>, depth: usize) -> WireResult<bool> {
-    match comp_id {
-        // NBT-valued components: custom_data, custom_name, item_name, intangible_projectile,
-        // map_decorations, debug_stick_state, entity_data, bucket_entity_data, block_entity_data,
-        // recipes, lock, container_loot.
-        0 | 5 | 6 | 19 | 27 | 36 | 37 | 38 | 39 | 43 | 55 | 56 => {
-            let _ = read_nbt_raw(r)?;
-        }
-        // VarInt-valued components.
-        1 | 2 | 3 | 8 | 13 | 16 | 26 | 28 | 41 | 50 => {
-            let _ = r.varint()?;
-        }
-        // Bool-valued components: unbreakable, enchantment_glint_override.
-        4 | 18 => {
-            let _ = r.bool()?;
-        }
-        // Unit components: hide_additional_tooltip, hide_tooltip, creative_slot_lock, fire_resistant.
-        14 | 15 | 17 | 21 => {}
-        // 7: lore
-        7 => {
-            let n = r.count(256)?;
-            for _ in 0..n {
-                let _ = read_nbt_raw(r)?;
-            }
-        }
-        // 9: enchantments, 23: stored_enchantments
-        9 | 23 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                let _ = r.varint()?;
-                let _ = r.varint()?;
-            }
-            let _ = r.bool()?; // show_in_tooltip
-        }
-        // 10: can_place_on, 11: can_break
-        10 | 11 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                skip_block_predicate_767(r)?;
-            }
-            let _ = r.bool()?; // show_in_tooltip
-        }
-        // 12: attribute_modifiers
-        12 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                let _ = r.varint()?; // attribute id
-                let _ = r.string(32767)?; // modifier id
-                let _ = r.f64()?; // amount
-                let _ = r.varint()?; // operation
-                let _ = r.varint()?; // slot group
-            }
-            let _ = r.bool()?; // show_in_tooltip
-        }
-        // 20: food
-        20 => {
-            let _ = r.varint()?; // nutrition
-            let _ = r.f32()?; // saturation
-            let _ = r.bool()?; // can_always_eat
-            let _ = r.f32()?; // eat_seconds
-            if r.bool()? && !skip_767_slot(r, depth + 1, false)? {
-                return Ok(false);
-            }
-            let eff_count = r.count(r.remaining())?;
-            for _ in 0..eff_count {
-                skip_mob_effect_767(r, depth + 1)?;
-                let _ = r.f32()?; // probability
-            }
-        }
-        // 22: tool
-        22 => {
-            let rule_count = r.count(r.remaining())?;
-            for _ in 0..rule_count {
-                skip_block_holder_set_767(r)?;
-                if r.bool()? {
-                    let _ = r.f32()?;
-                }
-                if r.bool()? {
-                    let _ = r.bool()?;
-                }
-            }
-            let _ = r.f32()?; // default_mining_speed
-            let _ = r.varint()?; // damage_per_block
-        }
-        // 24: dyed_color
-        24 => {
-            let _ = r.i32()?;
-            let _ = r.bool()?;
-        }
-        // 25: map_color
-        25 => {
-            let _ = r.i32()?;
-        }
-        // 29: charged_projectiles, 30: bundle_contents
-        29 | 30 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                if !skip_767_slot(r, depth + 1, false)? {
-                    return Ok(false);
-                }
-            }
-        }
-        // 31: potion_contents
-        31 => {
-            if r.bool()? {
-                let _ = r.varint()?;
-            }
-            if r.bool()? {
-                let _ = r.i32()?;
-            }
-            let eff_count = r.count(r.remaining())?;
-            for _ in 0..eff_count {
-                skip_mob_effect_767(r, depth + 1)?;
-            }
-        }
-        // 32: suspicious_stew_effects
-        32 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                let _ = r.varint()?;
-                let _ = r.varint()?;
-            }
-        }
-        // 33: writable_book_content
-        33 => {
-            let n = r.count(100)?;
-            for _ in 0..n {
-                let _ = r.string(1024)?;
-                if r.bool()? {
-                    let _ = r.string(1024)?;
-                }
-            }
-        }
-        // 34: written_book_content
-        34 => {
-            let _ = r.string(32)?; // raw title
-            if r.bool()? {
-                let _ = r.string(32)?; // filtered title
-            }
-            let _ = r.string(32767)?; // author
-            let _ = r.varint()?; // generation
-            let page_count = r.count(r.remaining())?;
-            for _ in 0..page_count {
-                let _ = read_nbt_raw(r)?;
-                if r.bool()? {
-                    let _ = read_nbt_raw(r)?;
-                }
-            }
-            let _ = r.bool()?; // resolved
-        }
-        // 35: trim
-        35 => {
-            if !skip_trim_material_holder_767(r)? || !skip_trim_pattern_holder_767(r)? {
-                return Ok(false);
-            }
-            let _ = r.bool()?; // show_in_tooltip
-        }
-        // 40: instrument
-        40 => match r.varint()? {
-            0 => {
-                skip_sound_holder_767(r)?;
-                let _ = r.f32()?; // use_duration
-                let _ = r.f32()?; // range
-                let _ = read_nbt_raw(r)?; // description
-            }
-            id if id > 0 => {}
-            _ => return Ok(false),
-        },
-        // 42: jukebox_playable
-        42 => {
-            if r.bool()? {
-                match r.varint()? {
-                    0 => {
-                        skip_sound_holder_767(r)?;
-                        let _ = read_nbt_raw(r)?; // description
-                        let _ = r.f32()?; // length_in_seconds
-                        let _ = r.varint()?; // comparator_output
-                    }
-                    id if id > 0 => {}
-                    _ => return Ok(false),
-                }
-            } else {
-                let _ = r.string(32767)?; // resource key
-            }
-            let _ = r.bool()?; // show_in_tooltip
-        }
-        // 44: lodestone_tracker
-        44 => {
-            if r.bool()? {
-                let _ = r.string(32767)?;
-                let _ = r.i64()?;
-            }
-            let _ = r.bool()?; // tracked
-        }
-        // 45: firework_explosion
-        45 => skip_firework_explosion(r)?,
-        // 46: fireworks
-        46 => {
-            let _ = r.varint()?; // flight_duration
-            let n = r.count(256)?;
-            for _ in 0..n {
-                skip_firework_explosion(r)?;
-            }
-        }
-        // 47: profile
-        47 => {
-            if r.bool()? {
-                let _ = r.string(64)?;
-            }
-            if r.bool()? {
-                let _ = r.uuid()?;
-            }
-            let prop_count = r.count(1024)?;
-            for _ in 0..prop_count {
-                let _ = r.string(32767)?;
-                let _ = r.string(32767)?;
-                if r.bool()? {
-                    let _ = r.string(32767)?;
-                }
-            }
-        }
-        // 48: note_block_sound
-        48 => {
-            let _ = r.string(32767)?;
-        }
-        // 49: banner_patterns
-        49 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                match r.varint()? {
-                    0 => {
-                        let _ = r.string(32767)?;
-                        let _ = r.string(32767)?;
-                    }
-                    id if id > 0 => {}
-                    _ => return Ok(false),
-                }
-                let _ = r.varint()?; // dye color
-            }
-        }
-        // 51: pot_decorations
-        51 => {
-            let n = r.count(4)?;
-            for _ in 0..n {
-                let _ = r.varint()?;
-            }
-        }
-        // 52: container
-        52 => {
-            let n = r.count(256)?;
-            for _ in 0..n {
-                if !skip_767_slot(r, depth + 1, true)? {
-                    return Ok(false);
-                }
-            }
-        }
-        // 53: block_state
-        53 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                let _ = r.string(32767)?;
-                let _ = r.string(32767)?;
-            }
-        }
-        // 54: bees
-        54 => {
-            let n = r.count(r.remaining())?;
-            for _ in 0..n {
-                let _ = read_nbt_raw(r)?;
-                let _ = r.varint()?;
-                let _ = r.varint()?;
-            }
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn skip_block_holder_set_767(r: &mut Reader<'_>) -> WireResult<()> {
-    let tag_or_len = r.varint()?;
-    if tag_or_len < 0 {
-        return Err(WireError::LimitExceeded("negative holder set size"));
-    }
-    if tag_or_len == 0 {
-        let _ = r.string(32767)?;
-        return Ok(());
-    }
-    let count = (tag_or_len - 1) as usize;
-    if count > r.remaining() {
-        return Err(WireError::UnexpectedEof);
-    }
-    for _ in 0..count {
-        let _ = r.varint()?;
+    w.varint(added.len() as i32);
+    for (id, data) in added {
+        w.varint(id);
+        w.bytes(&data);
     }
     Ok(())
 }
-
-fn skip_block_predicate_767(r: &mut Reader<'_>) -> WireResult<()> {
-    if r.bool()? {
-        skip_block_holder_set_767(r)?;
-    }
-    if r.bool()? {
-        let n = r.count(r.remaining())?;
-        for _ in 0..n {
-            let _ = r.string(32767)?;
-            if r.bool()? {
-                let _ = r.string(32767)?;
-            } else {
-                if r.bool()? {
-                    let _ = r.string(32767)?;
-                }
-                if r.bool()? {
-                    let _ = r.string(32767)?;
-                }
-            }
-        }
-    }
-    if r.bool()? {
-        let _ = read_nbt_raw(r)?;
-    }
-    Ok(())
-}
-
-fn skip_mob_effect_767(r: &mut Reader<'_>, depth: usize) -> WireResult<()> {
-    let _ = r.varint()?; // effect id
-    skip_effect_details_767(r, depth)
-}
-
-fn skip_effect_details_767(r: &mut Reader<'_>, depth: usize) -> WireResult<()> {
-    if depth >= MAX_COST_DEPTH {
-        return Err(WireError::LimitExceeded("mob effect nesting too deep"));
-    }
-    let _ = r.varint()?; // amplifier
-    let _ = r.varint()?; // duration
-    let _ = r.bool()?; // ambient
-    let _ = r.bool()?; // show_particles
-    let _ = r.bool()?; // show_icon
-    if r.bool()? {
-        skip_effect_details_767(r, depth + 1)?;
-    }
-    Ok(())
-}
-
-fn skip_sound_holder_767(r: &mut Reader<'_>) -> WireResult<()> {
-    match r.varint()? {
-        0 => {
-            let _ = r.string(32767)?;
-            if r.bool()? {
-                let _ = r.f32()?;
-            }
-        }
-        id if id > 0 => {}
-        _ => return Err(WireError::LimitExceeded("negative sound holder id")),
-    }
-    Ok(())
-}
-
-fn skip_trim_material_holder_767(r: &mut Reader<'_>) -> WireResult<bool> {
-    match r.varint()? {
-        0 => {
-            let _ = r.string(32767)?; // asset_name
-            let _ = r.varint()?; // ingredient
-            let _ = r.f32()?; // item_model_index
-            let override_count = r.count(r.remaining())?;
-            for _ in 0..override_count {
-                let _ = r.varint()?;
-                let _ = r.string(32767)?;
-            }
-            let _ = read_nbt_raw(r)?; // description
-            Ok(true)
-        }
-        id if id > 0 => Ok(true),
-        _ => Ok(false),
-    }
-}
-
-fn skip_trim_pattern_holder_767(r: &mut Reader<'_>) -> WireResult<bool> {
-    match r.varint()? {
-        0 => {
-            let _ = r.string(32767)?; // asset_id
-            let _ = r.varint()?; // template_item
-            let _ = read_nbt_raw(r)?; // description
-            let _ = r.bool()?; // decal
-            Ok(true)
-        }
-        id if id > 0 => Ok(true),
-        _ => Ok(false),
-    }
-}
-
-fn skip_firework_explosion(r: &mut Reader<'_>) -> WireResult<()> {
-    let _ = r.varint()?; // shape
-    let colors = r.count(1024)?;
-    for _ in 0..colors {
-        let _ = r.i32()?;
-    }
-    let fades = r.count(1024)?;
-    for _ in 0..fades {
-        let _ = r.i32()?;
-    }
-    let _ = r.bool()?; // has_trail
-    let _ = r.bool()?; // has_twinkle
-    Ok(())
-}
-
-// ===========================================================================
-// Tests
-// ===========================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1403,7 +1114,7 @@ mod tests {
         w.varint(1); // amplifier
         w.varint(200); // duration
         w.i8(0x06); // visible | show_icon
-        let out = translate_update_mob_effect_767_to_777(&w.data, &remap).unwrap();
+        let out = translate_update_mob_effect_767_to_777(&w.data, &remap).unwrap().unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 42);
         assert_eq!(r.varint().unwrap(), 9);
@@ -1415,7 +1126,7 @@ mod tests {
         let mut rw = Writer::new();
         rw.varint(42);
         rw.varint(0); // speed (767: 0 -> 777: 0)
-        let rem_out = translate_remove_mob_effect_767_to_777(&rw.data, &remap).unwrap();
+        let rem_out = translate_remove_mob_effect_767_to_777(&rw.data, &remap).unwrap().unwrap();
         let mut rr = Reader::new(&rem_out);
         assert_eq!(rr.varint().unwrap(), 42);
         assert_eq!(rr.varint().unwrap(), 0);
@@ -1714,7 +1425,9 @@ mod tests {
         w.string("minecraft:item");
         w.varint(0); // root index
 
-        let out = translate_commands_767_to_777(&w.data).unwrap();
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::new();
+        let out = translate_commands_767_to_777(&w.data, &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 4);
         // 0: root
@@ -1749,7 +1462,13 @@ mod tests {
         bad.string("modarg");
         bad.varint(99);
         bad.varint(0);
-        assert!(translate_commands_767_to_777(&bad.data).is_err());
+        let degraded = translate_commands_767_to_777(&bad.data, &remap, &reg).unwrap();
+        let mut dr = Reader::new(&degraded);
+        assert_eq!(dr.varint().unwrap(), 1); // synthetic root node
+        assert_eq!(dr.u8().unwrap(), 0); // root flags
+        assert_eq!(dr.varint().unwrap(), 0); // 0 children
+        assert_eq!(dr.varint().unwrap(), 0); // root_index = 0
+        assert_eq!(dr.remaining(), 0);
     }
 
     #[test]
@@ -1838,5 +1557,114 @@ mod tests {
         assert_eq!(rr.varint().unwrap(), 1);
         assert_eq!(rr.remaining(), 0);
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn commands_remap_shifted_parser_degrade_via_skipper_and_prune_redirects() {
+        let mut remap = RemapTable::new();
+        remap.record_command_argument_type(80, "minecraft:color".into());
+        remap.record_command_argument_type(95, "modx:enum".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_command_argument_skipper(
+            "modx".to_owned(),
+            std::sync::Arc::new(|name, rest| (name == "modx:enum" && rest.len() >= 2).then_some(2)),
+        );
+
+        let mut w = Writer::new();
+        w.varint(4);
+        // 0: root -> children 1, 2, 3
+        w.u8(0);
+        w.varint(3);
+        w.varint(1);
+        w.varint(2);
+        w.varint(3);
+        // 1: shifted vanilla color parser (wire id 80 -> 777 id 16)
+        w.u8(2);
+        w.varint(0);
+        w.string("col");
+        w.varint(80);
+        // 2: modded parser with skipper (consumes 2 bytes, degrades to brigadier:string=5 SINGLE_WORD=0)
+        w.u8(2);
+        w.varint(0);
+        w.string("mode");
+        w.varint(95);
+        w.bytes(&[0xAA, 0xBB]);
+        // 3: trailing literal preserved after degraded modded node
+        w.u8(1 | 4);
+        w.varint(0);
+        w.string("ok");
+        w.varint(0);
+
+        let out = translate_commands_767_to_777(&w.data, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 4);
+        // root
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), 3);
+        let _ = (r.varint().unwrap(), r.varint().unwrap(), r.varint().unwrap());
+        // node 1
+        assert_eq!(r.u8().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "col");
+        assert_eq!(r.varint().unwrap(), 16);
+        // node 2 degraded
+        assert_eq!(r.u8().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "mode");
+        assert_eq!(r.varint().unwrap(), 5); // brigadier:string
+        assert_eq!(r.varint().unwrap(), 0); // SINGLE_WORD
+        // node 3 preserved
+        assert_eq!(r.u8().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "ok");
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+
+        // Unskippable modded parser mid-tree truncates cleanly and prunes child/redirect >= kept count.
+        let mut trunc = Writer::new();
+        trunc.varint(3);
+        // 0: root -> children 1, 2; redirect -> 2 (must be pruned!)
+        trunc.u8(0 | 8);
+        trunc.varint(2);
+        trunc.varint(1);
+        trunc.varint(2);
+        trunc.varint(2); // redirect target out of range after truncation
+        // 1: valid literal
+        trunc.u8(1);
+        trunc.varint(0);
+        trunc.string("hi");
+        // 2: unskippable modded parser
+        trunc.u8(2);
+        trunc.varint(0);
+        trunc.string("bad");
+        trunc.varint(123);
+        trunc.varint(0);
+
+        let tout = translate_commands_767_to_777(&trunc.data, &remap, &BridgeRegistry::new()).unwrap();
+        let mut tr = Reader::new(&tout);
+        assert_eq!(tr.varint().unwrap(), 2); // nodes 0 and 1 kept
+        let root_flags = tr.u8().unwrap();
+        assert_eq!(root_flags & 8, 0); // pruned invalid redirect
+        assert_eq!(tr.varint().unwrap(), 1); // only child 1 kept
+        assert_eq!(tr.varint().unwrap(), 1);
+        assert_eq!(tr.u8().unwrap(), 1);
+        assert_eq!(tr.varint().unwrap(), 0);
+        assert_eq!(tr.string(64).unwrap(), "hi");
+        assert_eq!(tr.varint().unwrap(), 0);
+        assert_eq!(tr.remaining(), 0);
+    }
+
+    #[test]
+    fn cooldown_fallback_increments_diagnostic_counter() {
+        let remap = RemapTable::new();
+        crate::diag::reset_key("cooldown_fallback", "item_9999");
+        let mut cw = Writer::new();
+        cw.varint(9999);
+        cw.varint(20);
+        let out = translate_cooldown_767_to_777(&cw.data, &remap).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.string(64).unwrap(), "minecraft:air");
+        assert_eq!(r.varint().unwrap(), 20);
+        assert_eq!(crate::diag::count("cooldown_fallback", "item_9999"), 1);
     }
 }
